@@ -15,7 +15,7 @@ import type {
 } from '../../types/domain.ts';
 import type { ExtractedCandidatePoint } from '../../types/worker.ts';
 import { projectDataToPixel, projectPixelToData } from './axisProjection.ts';
-import { detectLegendBoxesSync } from './autoAxesAndGrid.ts';
+import { detectLegendBoxesSync, expandToEnclosingSpineBox } from './autoAxesAndGrid.ts';
 import {
   compileColorFilter,
   estimateBackgroundRgb,
@@ -59,14 +59,7 @@ function segmentForeground(
   let plotMask: Uint8Array | null = null;
   if (params.clipToPlotBox !== false && plotBoxPolygon && plotBoxPolygon.length >= 3) {
     plotMask = createMask(width, height);
-    const poly =
-      params.plotBoxMarginPx !== 0
-        ? offsetPolygon(plotBoxPolygon, params.plotBoxMarginPx)
-        : plotBoxPolygon;
-    applyPolygonMask(plotMask, width, height, poly, false);
 
-    // Automatically detect bordered legend boxes strictly inside the plot frame and zero them
-    // out (with 2px safety margin) so legend symbols never pollute extracted curves or dots.
     let pMinX = Infinity;
     let pMaxX = -Infinity;
     let pMinY = Infinity;
@@ -77,13 +70,72 @@ function segmentForeground(
       if (pt.py < pMinY) pMinY = pt.py;
       if (pt.py > pMaxY) pMaxY = pt.py;
     }
-    if (pMaxX - pMinX >= 70 && pMaxY - pMinY >= 55) {
-      const legendBoxes = detectLegendBoxesSync(rgba, width, height, {
-        x: pMinX,
-        y: pMinY,
-        width: pMaxX - pMinX,
-        height: pMaxY - pMinY,
+
+    // Check whether plotBoxPolygon is a flat axis-aligned rectangle (affine XY plot).
+    // If calibrated tick pins are inset inside Matplotlib/Origin axis margins (e.g. ticks 0..250
+    // while data reaches 277 inside the black spines), expand strictly to the enclosing outer spines
+    // so margin data points are never chopped off while titles, ticks, and sibling panels stay excluded.
+    let usedExpandedSpineBox = false;
+    let legendSearchRect = {
+      x: pMinX,
+      y: pMinY,
+      width: pMaxX - pMinX,
+      height: pMaxY - pMinY,
+    };
+
+    if (plotBoxPolygon.length === 4 && pMaxX - pMinX >= 40 && pMaxY - pMinY >= 35) {
+      const isAxisAligned = plotBoxPolygon.every((pt, idx) => {
+        const next = plotBoxPolygon[(idx + 1) % 4]!;
+        return Math.abs(pt.px - next.px) <= 3 || Math.abs(pt.py - next.py) <= 3;
       });
+      if (isAxisAligned) {
+        const expanded = expandToEnclosingSpineBox(rgba, width, height, legendSearchRect);
+        const grewOutward =
+          expanded.x < legendSearchRect.x - 1 ||
+          expanded.y < legendSearchRect.y - 1 ||
+          expanded.x + expanded.width > legendSearchRect.x + legendSearchRect.width + 1 ||
+          expanded.y + expanded.height > legendSearchRect.y + legendSearchRect.height + 1;
+        if (grewOutward && expanded.width >= 40 && expanded.height >= 35) {
+          const isDarkInk =
+            params.colorFilter.mode === 'foreground' &&
+            params.colorFilter.swatches.length > 0 &&
+            params.colorFilter.swatches.every((sw) => {
+              const lab = rgbToLab(sw);
+              return lab.L < 40 && Math.hypot(lab.a, lab.b) < 16;
+            });
+          const spineInset = isDarkInk || params.plotBoxMarginPx < 0 ? 5 : 2;
+          const safeW = Math.max(4, expanded.width - spineInset * 2);
+          const safeH = Math.max(4, expanded.height - spineInset * 2);
+          applyBoxMask(
+            plotMask,
+            width,
+            height,
+            {
+              x: expanded.x + spineInset,
+              y: expanded.y + spineInset,
+              width: safeW,
+              height: safeH,
+            },
+            false,
+          );
+          legendSearchRect = expanded;
+          usedExpandedSpineBox = true;
+        }
+      }
+    }
+
+    if (!usedExpandedSpineBox) {
+      const poly =
+        params.plotBoxMarginPx !== 0
+          ? offsetPolygon(plotBoxPolygon, params.plotBoxMarginPx)
+          : plotBoxPolygon;
+      applyPolygonMask(plotMask, width, height, poly, false);
+    }
+
+    // Automatically detect bordered legend boxes strictly inside the plot frame and zero them
+    // out (with 2px safety margin) so legend symbols never pollute extracted curves or dots.
+    if (legendSearchRect.width >= 70 && legendSearchRect.height >= 55) {
+      const legendBoxes = detectLegendBoxesSync(rgba, width, height, legendSearchRect);
       for (const lb of legendBoxes) {
         applyBoxMask(
           plotMask,
@@ -1493,7 +1545,207 @@ function extractFilledMarkersOnCurves(
   return accepted.map((a) => a.point);
 }
 
+interface CompactBlobFragment {
+  pixels: number[];
+  area: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  bw: number;
+  bh: number;
+  cx: number;
+  cy: number;
+  sumX: number;
+  sumY: number;
+  sumW: number;
+  deSum: number;
+  circularity: number;
+  aspect: number;
+  fillRatio: number;
+}
+
+/**
+ * Merge fragments of a single scatter marker that was sliced into 2+ crescent pieces
+ * by an overlapping curve, trendline, or marker of a DIFFERENT color drawn on top of it.
+ *
+ * Uses both tight single-marker union geometry AND direct photometric verification along the
+ * inter-fragment chord (requiring non-background occluding ink between fragments) so genuinely
+ * distinct adjacent dots separated by paper background are NEVER mistakenly merged.
+ */
+function mergeOccludedMarkerFragments(
+  rgba: Uint8ClampedArray,
+  field: SegmentedField,
+  width: number,
+  height: number,
+  fragments: CompactBlobFragment[],
+  minArea: number,
+  maxArea: number,
+): {
+  mergedPoints: ExtractedCandidatePoint[];
+  consumedIndices: Set<number>;
+} {
+  const n = fragments.length;
+  if (n < 2) return { mergedPoints: [], consumedIndices: new Set() };
+
+  const bgRgb = estimateBackgroundRgb(rgba, width, height);
+  const bgLab = rgbToLab(bgRgb);
+
+  const parent = new Int32Array(n);
+  for (let i = 0; i < n; i++) parent[i] = i;
+  const find = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r]!;
+    let c = x;
+    while (parent[c] !== r) {
+      const next = parent[c]!;
+      parent[c] = r;
+      c = next;
+    }
+    return r;
+  };
+  const unite = (a: number, b: number): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  for (let i = 0; i < n; i++) {
+    const a = fragments[i]!;
+    for (let j = i + 1; j < n; j++) {
+      const b = fragments[j]!;
+
+      // 1. Fast bounding-box gap check (occluding line/symbol width <= 7.5 px)
+      const gapX = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX));
+      const gapY = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY));
+      if (gapX > 7.5 || gapY > 7.5 || Math.hypot(gapX, gapY) > 7.5) continue;
+
+      // 2. Union bounding-box must look like ONE compact marker (NOT two side-by-side full dots!)
+      const uMinX = Math.min(a.minX, b.minX);
+      const uMaxX = Math.max(a.maxX, b.maxX);
+      const uMinY = Math.min(a.minY, b.minY);
+      const uMaxY = Math.max(a.maxY, b.maxY);
+      const uW = uMaxX - uMinX + 1;
+      const uH = uMaxY - uMinY + 1;
+      const uMax = Math.max(uW, uH);
+      const uMin = Math.min(uW, uH);
+
+      if (uMax > 24 || uMax / Math.max(1, uMin) > 1.52) continue;
+      const maxFragSpan = Math.max(a.bw, a.bh, b.bw, b.bh);
+      if (uMax > maxFragSpan * 1.85 + 2) continue;
+
+      const centroidDist = Math.hypot(a.cx - b.cx, a.cy - b.cy);
+      if (centroidDist > uMax * 0.92) continue;
+
+      // Guard against merging two already-complete, symmetric full circles
+      const bothFullCircles =
+        a.circularity >= 0.78 &&
+        b.circularity >= 0.78 &&
+        a.fillRatio >= 0.68 &&
+        b.fillRatio >= 0.68 &&
+        a.area >= minArea &&
+        b.area >= minArea &&
+        centroidDist >= 0.72 * 0.5 * (Math.max(a.bw, a.bh) + Math.max(b.bw, b.bh));
+      if (bothFullCircles) continue;
+
+      const estCircleArea = (Math.PI / 4) * uW * uH;
+      if (a.area + b.area > estCircleArea * 0.95 + 8) continue;
+
+      // 3. Photometric occluder check along the chord from A to B:
+      // non-foreground pixels separating A and B MUST be contrasting occluding ink (not paper!)
+      const steps = Math.max(6, Math.ceil(centroidDist * 2));
+      let nonFgCount = 0;
+      let occluderCount = 0;
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps;
+        const sx = Math.round(a.cx + (b.cx - a.cx) * t);
+        const sy = Math.round(a.cy + (b.cy - a.cy) * t);
+        if (sx < 0 || sx >= width || sy < 0 || sy >= height) continue;
+        const idx = sy * width + sx;
+        if (field.fgMask[idx]! !== 0) continue;
+        nonFgCount++;
+        const off = idx * 4;
+        const [L, la, lb] = rgbBytesToLabTuple(rgba[off]!, rgba[off + 1]!, rgba[off + 2]!);
+        const deBg = Math.hypot(L - bgLab.L, la - bgLab.a, lb - bgLab.b);
+        if (deBg >= 18) occluderCount++;
+      }
+
+      if (nonFgCount >= 1 && occluderCount / nonFgCount >= 0.55) {
+        unite(i, j);
+      }
+    }
+  }
+
+  const groups = new Map<number, number[]>();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    const list = groups.get(r);
+    if (list) list.push(i);
+    else groups.set(r, [i]);
+  }
+
+  const mergedPoints: ExtractedCandidatePoint[] = [];
+  const consumedIndices = new Set<number>();
+
+  for (const memberIndices of groups.values()) {
+    if (memberIndices.length < 2) continue;
+
+    let uMinX = width;
+    let uMaxX = -1;
+    let uMinY = height;
+    let uMaxY = -1;
+    let totalArea = 0;
+    let sumX = 0;
+    let sumY = 0;
+    let sumW = 0;
+    let deSum = 0;
+
+    for (const idx of memberIndices) {
+      const f = fragments[idx]!;
+      if (f.minX < uMinX) uMinX = f.minX;
+      if (f.maxX > uMaxX) uMaxX = f.maxX;
+      if (f.minY < uMinY) uMinY = f.minY;
+      if (f.maxY > uMaxY) uMaxY = f.maxY;
+      totalArea += f.area;
+      sumX += f.sumX;
+      sumY += f.sumY;
+      sumW += f.sumW;
+      deSum += f.deSum;
+    }
+
+    const uW = uMaxX - uMinX + 1;
+    const uH = uMaxY - uMinY + 1;
+    const uMax = Math.max(uW, uH);
+    const uMin = Math.min(uW, uH);
+    if (uMax > 26 || uMax / Math.max(1, uMin) > 1.65) continue;
+    if (totalArea < Math.max(6, Math.floor(minArea * 0.65)) || totalArea > maxArea) continue;
+    if (sumW <= 0) continue;
+
+    for (const idx of memberIndices) consumedIndices.add(idx);
+
+    // Outer union bounding-box center restores the exact unoccluded circle center even when the
+    // crossing curve cuts slightly off-center (blended 70/30 with weighted centroid for smoothness).
+    const bboxCx = 0.5 * (uMinX + uMaxX + 1);
+    const bboxCy = 0.5 * (uMinY + uMaxY + 1);
+    const weightCx = sumX / sumW;
+    const weightCy = sumY / sumW;
+    const finalCx = 0.7 * bboxCx + 0.3 * weightCx;
+    const finalCy = 0.7 * bboxCy + 0.3 * weightCy;
+
+    mergedPoints.push({
+      px: finalCx,
+      py: finalCy,
+      origin: 'auto',
+      areaPx: Math.round((Math.PI / 4) * uW * uH),
+      confidenceDeltaE: deSum / sumW,
+    });
+  }
+
+  return { mergedPoints, consumedIndices };
+}
+
 function extractBlobMarkers(
+  rgba: Uint8ClampedArray,
   field: SegmentedField,
   width: number,
   height: number,
@@ -1506,10 +1758,12 @@ function extractBlobMarkers(
   const queue = new Int32Array(total);
   const candidates: Array<{ pt: ExtractedCandidatePoint; priority: number; nmsR: number }> = [];
   const hollowExclusions: Array<{ px: number; py: number; r: number }> = [];
+  const compactFragments: CompactBlobFragment[] = [];
 
   const minArea = Math.max(1, params.minBlobAreaPx);
   const maxArea = Math.max(minArea, params.maxBlobAreaPx);
   const minCirc = Math.max(0, Math.min(1, params.minCircularity));
+  const minFragmentArea = Math.max(4, Math.min(minArea, Math.floor(minArea * 0.35)));
 
   for (let y = 0; y < height; y++) {
     const row = y * width;
@@ -1571,7 +1825,7 @@ function extractBlobMarkers(
       }
 
       const area = compPixels.length;
-      if (area < minArea || sumW <= 0) continue;
+      if (area < minFragmentArea || sumW <= 0) continue;
 
       // Reject tiny thin inward axis tick stubs clipped by plotBoxPolygon / roiClipMask border
       const bw = maxX - minX + 1;
@@ -1600,6 +1854,32 @@ function extractBlobMarkers(
       const circularity = Math.min(1, (4 * Math.PI * area) / (perim * perim));
       const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
       const fillRatio = area / Math.max(1, bw * bh);
+
+      // Collect compact small-to-medium blobs for the occluded/curve-sliced fragment merger
+      if (area <= maxArea && Math.max(bw, bh) <= 24) {
+        compactFragments.push({
+          pixels: compPixels,
+          area,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          bw,
+          bh,
+          cx: sumX / sumW,
+          cy: sumY / sumW,
+          sumX,
+          sumY,
+          sumW,
+          deSum,
+          circularity,
+          aspect,
+          fillRatio,
+        });
+        continue;
+      }
+
+      if (area < minArea) continue;
 
       // Aspect <= 2.15 and fillRatio >= 0.34 reject inward axis tick marks (6x2 bars) and diagonal curve stubs
       const passesDirect =
@@ -1750,6 +2030,182 @@ function extractBlobMarkers(
       }
 
       // Fallback for compact direct blobs (e.g. non-circular diamonds/triangles without holes)
+      if (!foundSpecialized && passesDirect) {
+        const centroidX = sumX / sumW;
+        const centroidY = sumY / sumW;
+        let moment = 0;
+        for (const pIdx of compPixels) {
+          const px = (pIdx % width) + 0.5;
+          const py = ((pIdx - (pIdx % width)) / width) + 0.5;
+          moment += (px - centroidX) ** 2 + (py - centroidY) ** 2;
+        }
+        candidates.push({
+          pt: {
+            px: centroidX,
+            py: centroidY,
+            origin: 'auto',
+            areaPx: area,
+            moment,
+            confidenceDeltaE: deSum / sumW,
+          },
+          priority: 1,
+          nmsR: 6,
+        });
+      }
+    }
+  }
+
+  // Run Occluded/Line-Sliced Marker Fragment Merger on compact blobs first so curve-sliced dots
+  // (e.g., red dots bisected by a blue spline drawn on top) merge into ONE exact centered marker!
+  if (compactFragments.length > 0) {
+    const { mergedPoints, consumedIndices } = mergeOccludedMarkerFragments(
+      rgba,
+      field,
+      width,
+      height,
+      compactFragments,
+      minArea,
+      maxArea,
+    );
+    for (const mp of mergedPoints) {
+      const estR = Math.sqrt(Math.max(16, mp.areaPx ?? 64) / Math.PI);
+      candidates.push({
+        pt: mp,
+        priority: 3,
+        nmsR: Math.max(6, Math.round(estR * 1.15)),
+      });
+    }
+
+    // Process remaining unconsumed compact fragments through standard Paths A / B / A2 / fallback
+    for (let fi = 0; fi < compactFragments.length; fi++) {
+      if (consumedIndices.has(fi)) continue;
+      const frag = compactFragments[fi]!;
+      if (frag.area < minArea) continue;
+
+      const {
+        pixels: compPixels,
+        area,
+        minX,
+        maxX,
+        minY,
+        maxY,
+        bw,
+        bh,
+        sumX,
+        sumY,
+        sumW,
+        deSum,
+        circularity,
+        aspect,
+        fillRatio,
+      } = frag;
+
+      const passesDirect =
+        area <= maxArea &&
+        circularity >= minCirc &&
+        aspect <= 2.15 &&
+        fillRatio >= 0.34;
+      const looksCleanIsolated =
+        passesDirect &&
+        circularity >= 0.58 &&
+        aspect <= 1.45 &&
+        fillRatio >= 0.48;
+
+      if (looksCleanIsolated) {
+        const centroidX = sumX / sumW;
+        const centroidY = sumY / sumW;
+        let moment = 0;
+        for (const pIdx of compPixels) {
+          const px = (pIdx % width) + 0.5;
+          const py = ((pIdx - (pIdx % width)) / width) + 0.5;
+          moment += (px - centroidX) ** 2 + (py - centroidY) ** 2;
+        }
+        candidates.push({
+          pt: {
+            px: centroidX,
+            py: centroidY,
+            origin: 'auto',
+            areaPx: area,
+            moment,
+            confidenceDeltaE: deSum / sumW,
+          },
+          priority: 3,
+          nmsR: 6,
+        });
+        continue;
+      }
+
+      let foundSpecialized = false;
+      const compHollowZones: Array<{ px: number; py: number; r: number }> = [];
+      if (bw >= 5 && bh >= 5 && fillRatio < 0.85) {
+        const hollows = extractHollowMarkersFromComponent(
+          field,
+          width,
+          height,
+          compPixels,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          minArea,
+          maxArea,
+        );
+        if (hollows.length > 0) {
+          foundSpecialized = true;
+          for (const h of hollows) {
+            const estR = Math.sqrt(Math.max(16, h.areaPx ?? 64) / Math.PI);
+            const exclR = Math.max(7, estR + 4.5);
+            compHollowZones.push({ px: h.px, py: h.py, r: exclR });
+            hollowExclusions.push({ px: h.px, py: h.py, r: exclR });
+            candidates.push({ pt: h, priority: 3, nmsR: Math.max(6, estR + 3) });
+          }
+        }
+      }
+
+      if (compHollowZones.length === 0) {
+        const cores = extractMarkerCoresFromComponent(
+          field,
+          width,
+          height,
+          compPixels,
+          compState,
+          dilatedFlag,
+          minArea,
+          maxArea,
+          minCirc,
+        );
+        if (cores.length > 0) {
+          if (passesDirect && cores.length === 1 && (cores[0]!.areaPx ?? 0) >= area * 0.9) {
+            const centroidX = sumX / sumW;
+            const centroidY = sumY / sumW;
+            let moment = 0;
+            for (const pIdx of compPixels) {
+              const px = (pIdx % width) + 0.5;
+              const py = ((pIdx - (pIdx % width)) / width) + 0.5;
+              moment += (px - centroidX) ** 2 + (py - centroidY) ** 2;
+            }
+            candidates.push({
+              pt: {
+                px: centroidX,
+                py: centroidY,
+                origin: 'auto',
+                areaPx: area,
+                moment,
+                confidenceDeltaE: deSum / sumW,
+              },
+              priority: 3,
+              nmsR: 6,
+            });
+            foundSpecialized = true;
+          } else {
+            foundSpecialized = true;
+            for (const c of cores) {
+              candidates.push({ pt: c, priority: 1, nmsR: 6 });
+            }
+          }
+        }
+      }
+
       if (!foundSpecialized && passesDirect) {
         const centroidX = sumX / sumW;
         const centroidY = sumY / sumW;
@@ -2027,13 +2483,14 @@ function extractTemplateMatches(
  * ============================================================================ */
 
 function extractMarkerFinder(
+  rgba: Uint8ClampedArray,
   field: SegmentedField,
   width: number,
   height: number,
   params: ExtractionParams,
   warnings: string[],
 ): ExtractedCandidatePoint[] {
-  const blobs = extractBlobMarkers(field, width, height, params);
+  const blobs = extractBlobMarkers(rgba, field, width, height, params);
   if (blobs.length === 0) return [];
 
   // Build empirical marker box around median-sized compact blob and run SAT-NCC to pick up touching markers
@@ -2686,10 +3143,10 @@ export function runExtractionSync(
       points = extractXStepInterpolated(field, width, height, params, axisSystem, true);
       break;
     case 'blob-markers':
-      points = extractBlobMarkers(field, width, height, params);
+      points = extractBlobMarkers(rgba, field, width, height, params);
       break;
     case 'marker-finder':
-      points = extractMarkerFinder(field, width, height, params, warnings);
+      points = extractMarkerFinder(rgba, field, width, height, params, warnings);
       break;
     case 'template-matcher':
       points = extractTemplateMatches(field, width, height, params, warnings);

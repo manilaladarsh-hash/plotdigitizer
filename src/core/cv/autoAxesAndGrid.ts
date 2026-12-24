@@ -433,11 +433,11 @@ function mergeLegendSegments(
 
 /**
  * Expand a tick-calibrated inner plot rect outward to its nearest enclosing dark outer spines
- * (stopping strictly at the first spine on each side so stacked sibling panels are never crossed).
- * Ensures corner legend boxes tucked into Matplotlib/Origin axis margins (between extreme tick
- * pins and outer spines) retain all 4 borders during legend detection.
+ * (stopping strictly at the first true spine on each side so stacked sibling panels are never crossed,
+ * while ignoring fainter interior gray gridlines that pass right through X1/X2/Y1/Y2).
+ * Handles both 4-spine closed frames (Matplotlib/Origin/PRB) and open L-shaped frames (Seaborn/Tufte).
  */
-function expandToEnclosingSpineBox(
+export function expandToEnclosingSpineBox(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -483,125 +483,240 @@ function expandToEnclosingSpineBox(
     return (77 * rgba[off]! + 150 * rgba[off + 1]! + 29 * rgba[off + 2]!) >> 8;
   };
 
-  // Sample vertical spine occupancy along [yStart..yEnd] at column x (with +-1px tolerance)
+  // Sample vertical spine occupancy AND median darkness contrast along [yStart..yEnd] at column x
   const vSampleStep = Math.max(1, Math.floor(bh / 96));
-  const vertSpineOcc = (x: number, yStart: number, yEnd: number): number => {
-    if (x < 1 || x >= width - 1 || yEnd <= yStart) return 0;
+  const vertSpineStats = (
+    x: number,
+    yStart: number,
+    yEnd: number,
+  ): { occ: number; medContrast: number } => {
+    if (x < 1 || x >= width - 1 || yEnd <= yStart) return { occ: 0, medContrast: 0 };
     let total = 0;
-    let hits = 0;
+    const hitContrasts: number[] = [];
     const xl = Math.max(0, x - 2);
     const xr = Math.min(width - 1, x + 2);
     for (let y = yStart; y <= yEnd; y += vSampleStep) {
       total++;
-      let hit = false;
+      let bestC = 0;
       for (let dx = -1; dx <= 1; dx++) {
         const cx = x + dx;
         if (cx < 0 || cx >= width) continue;
         const g = lumaAt(cx, y);
-        if (Math.abs(g - bgLuma) >= spineContrast) {
+        const c = Math.abs(g - bgLuma);
+        if (c >= spineContrast) {
           const dL = Math.abs(g - lumaAt(xl, y));
           const dR = Math.abs(g - lumaAt(xr, y));
-          if (dL >= edgeDelta || dR >= edgeDelta) {
-            hit = true;
-            break;
+          if ((dL >= edgeDelta || dR >= edgeDelta) && c > bestC) {
+            bestC = c;
           }
         }
       }
-      if (hit) hits++;
+      if (bestC > 0) hitContrasts.push(bestC);
     }
-    return total > 0 ? hits / total : 0;
+    if (total === 0 || hitContrasts.length === 0) return { occ: 0, medContrast: 0 };
+    hitContrasts.sort((a, b) => a - b);
+    return {
+      occ: hitContrasts.length / total,
+      medContrast: hitContrasts[hitContrasts.length >> 1]!,
+    };
   };
 
-  // Sample horizontal spine occupancy along [xStart..xEnd] at row y (with +-1px tolerance)
+  // Sample horizontal spine occupancy AND median darkness contrast along [xStart..xEnd] at row y
   const hSampleStep = Math.max(1, Math.floor(bw / 96));
-  const horizSpineOcc = (y: number, xStart: number, xEnd: number): number => {
-    if (y < 1 || y >= height - 1 || xEnd <= xStart) return 0;
+  const horizSpineStats = (
+    y: number,
+    xStart: number,
+    xEnd: number,
+  ): { occ: number; medContrast: number } => {
+    if (y < 1 || y >= height - 1 || xEnd <= xStart) return { occ: 0, medContrast: 0 };
     let total = 0;
-    let hits = 0;
+    const hitContrasts: number[] = [];
     const yu = Math.max(0, y - 2);
     const yd = Math.min(height - 1, y + 2);
     for (let x = xStart; x <= xEnd; x += hSampleStep) {
       total++;
-      let hit = false;
+      let bestC = 0;
       for (let dy = -1; dy <= 1; dy++) {
         const cy = y + dy;
         if (cy < 0 || cy >= height) continue;
         const g = lumaAt(x, cy);
-        if (Math.abs(g - bgLuma) >= spineContrast) {
+        const c = Math.abs(g - bgLuma);
+        if (c >= spineContrast) {
           const dU = Math.abs(g - lumaAt(x, yu));
           const dD = Math.abs(g - lumaAt(x, yd));
-          if (dU >= edgeDelta || dD >= edgeDelta) {
-            hit = true;
-            break;
+          if ((dU >= edgeDelta || dD >= edgeDelta) && c > bestC) {
+            bestC = c;
           }
         }
       }
-      if (hit) hits++;
+      if (bestC > 0) hitContrasts.push(bestC);
     }
-    return total > 0 ? hits / total : 0;
+    if (total === 0 || hitContrasts.length === 0) return { occ: 0, medContrast: 0 };
+    hitContrasts.sort((a, b) => a - b);
+    return {
+      occ: hitContrasts.length / total,
+      medContrast: hitContrasts[hitContrasts.length >> 1]!,
+    };
   };
 
-  const maxPadX = Math.min(140, Math.max(24, Math.round(bw * 0.22)));
-  const maxPadY = Math.min(140, Math.max(24, Math.round(bh * 0.25)));
-  const occThresh = 0.65;
+  const maxPadX = Math.min(140, Math.max(24, Math.round(bw * 0.24)));
+  const maxPadY = Math.min(140, Math.max(24, Math.round(bh * 0.28)));
+  const occThresh = 0.62;
 
-  const findSpineOutwardX = (startX: number, dir: -1 | 1): number => {
-    // Check if startX (within +-2px) is already on the outer spine
+  // Measure the darkest genuine outer spine contrast across the 4 margin search bands so
+  // fainter gray interior gridlines passing right through X1/X2/Y1/Y2 never masquerade as spines
+  let maxTrueContrast = spineContrast;
+  for (let d = 0; d <= maxPadX; d += 2) {
+    if (bx0 - d > 0) {
+      const s = vertSpineStats(bx0 - d, by0, by1);
+      if (s.occ >= occThresh && s.medContrast > maxTrueContrast) maxTrueContrast = s.medContrast;
+    }
+    if (bx1 + d < width - 1) {
+      const s = vertSpineStats(bx1 + d, by0, by1);
+      if (s.occ >= occThresh && s.medContrast > maxTrueContrast) maxTrueContrast = s.medContrast;
+    }
+  }
+  for (let d = 0; d <= maxPadY; d += 2) {
+    if (by0 - d > 0) {
+      const s = horizSpineStats(by0 - d, bx0, bx1);
+      if (s.occ >= occThresh && s.medContrast > maxTrueContrast) maxTrueContrast = s.medContrast;
+    }
+    if (by1 + d < height - 1) {
+      const s = horizSpineStats(by1 + d, bx0, bx1);
+      if (s.occ >= occThresh && s.medContrast > maxTrueContrast) maxTrueContrast = s.medContrast;
+    }
+  }
+  const trueSpineMinContrast = Math.max(spineContrast, Math.round(maxTrueContrast * 0.62));
+
+  const findSpineOutwardX = (
+    startX: number,
+    dir: -1 | 1,
+    yStart: number,
+    yEnd: number,
+  ): { coord: number; found: boolean } => {
     for (let d = 0; d <= 2; d++) {
       const cx = startX + dir * d;
-      if (vertSpineOcc(cx, by0, by1) >= occThresh) return cx;
+      const st = vertSpineStats(cx, yStart, yEnd);
+      if (st.occ >= occThresh && st.medContrast >= trueSpineMinContrast) {
+        return { coord: cx, found: true };
+      }
     }
-    // Scan strictly outward to the FIRST full-height enclosing spine
     for (let d = 3; d <= maxPadX; d++) {
       const cx = startX + dir * d;
       if (cx <= 0 || cx >= width - 1) break;
-      if (vertSpineOcc(cx, by0, by1) >= occThresh) {
-        // Refine +/-2px to peak spine center
+      const st = vertSpineStats(cx, yStart, yEnd);
+      if (st.occ >= occThresh && st.medContrast >= trueSpineMinContrast) {
         let bestX = cx;
-        let bestO = vertSpineOcc(cx, by0, by1);
+        let bestScore = st.occ * st.medContrast;
         for (let r = 1; r <= 2; r++) {
           const rx = cx + dir * r;
-          const o = vertSpineOcc(rx, by0, by1);
-          if (o > bestO) {
-            bestO = o;
+          const rs = vertSpineStats(rx, yStart, yEnd);
+          const sc = rs.occ * rs.medContrast;
+          if (rs.occ >= occThresh && sc > bestScore) {
+            bestScore = sc;
             bestX = rx;
           }
         }
-        return bestX;
+        return { coord: bestX, found: true };
       }
     }
-    return startX;
+    return { coord: startX, found: false };
   };
 
-  const findSpineOutwardY = (startY: number, dir: -1 | 1): number => {
+  const findSpineOutwardY = (
+    startY: number,
+    dir: -1 | 1,
+    xStart: number,
+    xEnd: number,
+  ): { coord: number; found: boolean } => {
     for (let d = 0; d <= 2; d++) {
       const cy = startY + dir * d;
-      if (horizSpineOcc(cy, bx0, bx1) >= occThresh) return cy;
+      const st = horizSpineStats(cy, xStart, xEnd);
+      if (st.occ >= occThresh && st.medContrast >= trueSpineMinContrast) {
+        return { coord: cy, found: true };
+      }
     }
     for (let d = 3; d <= maxPadY; d++) {
       const cy = startY + dir * d;
       if (cy <= 0 || cy >= height - 1) break;
-      if (horizSpineOcc(cy, bx0, bx1) >= occThresh) {
+      const st = horizSpineStats(cy, xStart, xEnd);
+      if (st.occ >= occThresh && st.medContrast >= trueSpineMinContrast) {
         let bestY = cy;
-        let bestO = horizSpineOcc(cy, bx0, bx1);
+        let bestScore = st.occ * st.medContrast;
         for (let r = 1; r <= 2; r++) {
           const ry = cy + dir * r;
-          const o = horizSpineOcc(ry, bx0, bx1);
-          if (o > bestO) {
-            bestO = o;
+          const rs = horizSpineStats(ry, xStart, xEnd);
+          const sc = rs.occ * rs.medContrast;
+          if (rs.occ >= occThresh && sc > bestScore) {
+            bestScore = sc;
             bestY = ry;
           }
         }
-        return bestY;
+        return { coord: bestY, found: true };
       }
     }
-    return startY;
+    return { coord: startY, found: false };
   };
 
-  const outL = findSpineOutwardX(bx0, -1);
-  const outR = findSpineOutwardX(bx1, 1);
-  const outT = findSpineOutwardY(by0, -1);
-  const outB = findSpineOutwardY(by1, 1);
+  const leftRes = findSpineOutwardX(bx0, -1, by0, by1);
+  const rightRes = findSpineOutwardX(bx1, 1, by0, by1);
+  const topRes = findSpineOutwardY(by0, -1, leftRes.coord, rightRes.coord);
+  const botRes = findSpineOutwardY(by1, 1, leftRes.coord, rightRes.coord);
+
+  let outL = leftRes.coord;
+  let outR = rightRes.coord;
+  let outT = topRes.coord;
+  let outB = botRes.coord;
+
+  // Open-spine L-frame support (Seaborn/Tufte plots with no top or right box border):
+  // follow the actual left spine upward past by0, and bottom spine rightward past bx1.
+  if (!topRes.found && leftRes.found) {
+    let tipY = by0;
+    let gap = 0;
+    const minY = Math.max(1, by0 - maxPadY);
+    for (let y = by0; y >= minY; y--) {
+      let hit = false;
+      for (let dx = -1; dx <= 1; dx++) {
+        const cx = outL + dx;
+        if (cx >= 0 && cx < width && Math.abs(lumaAt(cx, y) - bgLuma) >= trueSpineMinContrast) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        tipY = y;
+        gap = 0;
+      } else {
+        gap++;
+        if (gap > 4) break;
+      }
+    }
+    if (by0 - tipY >= 4) outT = tipY;
+  }
+
+  if (!rightRes.found && botRes.found) {
+    let tipX = bx1;
+    let gap = 0;
+    const maxX = Math.min(width - 2, bx1 + maxPadX);
+    for (let x = bx1; x <= maxX; x++) {
+      let hit = false;
+      for (let dy = -1; dy <= 1; dy++) {
+        const cy = outB + dy;
+        if (cy >= 0 && cy < height && Math.abs(lumaAt(x, cy) - bgLuma) >= trueSpineMinContrast) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        tipX = x;
+        gap = 0;
+      } else {
+        gap++;
+        if (gap > 4) break;
+      }
+    }
+    if (tipX - bx1 >= 4) outR = tipX;
+  }
 
   return {
     x: outL,
@@ -689,6 +804,7 @@ export function detectLegendBoxesSync(
   }
 
   // Edge-aware thin horizontal & vertical border candidate maps inside ROI
+  // Includes neutral-gray Matplotlib default legend border (#CCCCCC on white/light-gray paper)
   const edgeH = new Uint8Array(roiW * roiH);
   const edgeV = new Uint8Array(roiW * roiH);
   const contrastThresh = 22;
@@ -708,15 +824,18 @@ export function detectLegendBoxesSync(
     for (let rx = 0; rx < roiW; rx++) {
       const lx = x0 + rx - gx0;
       const g = gray[lRow + lx]!;
+      const ch = chroma[lRow + lx]!;
       const bgDiff = Math.abs(g - bgLuma);
+      const isNeutral = ch <= 24;
 
-      // Horizontal border edge (thin 1-3px line contrasting with bg OR crisp semi-opaque legend fill edge)
+      // Horizontal border edge (thin 1-3px dark/gray border OR Matplotlib #CCCCCC semi-opaque edge)
       const dUp = Math.max(Math.abs(g - gray[up1 + lx]!), Math.abs(g - gray[up2 + lx]!));
       const dDn = Math.max(Math.abs(g - gray[dn1 + lx]!), Math.abs(g - gray[dn2 + lx]!));
       const dUp3 = Math.abs(g - gray[up3 + lx]!);
       const dDn3 = Math.abs(g - gray[dn3 + lx]!);
       if (
         (bgDiff >= contrastThresh && (dUp >= gradThresh || dDn >= gradThresh) && (dUp3 >= 14 || dDn3 >= 14)) ||
+        (isNeutral && bgDiff >= 13 && (dUp >= 10 || dDn >= 10) && (dUp3 >= 9 || dDn3 >= 9)) ||
         (dUp >= 24 && dDn >= 24)
       ) {
         edgeH[rRow + rx] = 1;
@@ -735,6 +854,7 @@ export function detectLegendBoxesSync(
       const dRt3 = Math.abs(g - gray[lRow + lxP3]!);
       if (
         (bgDiff >= contrastThresh && (dLt >= gradThresh || dRt >= gradThresh) && (dLt3 >= 14 || dRt3 >= 14)) ||
+        (isNeutral && bgDiff >= 13 && (dLt >= 10 || dRt >= 10) && (dLt3 >= 9 || dRt3 >= 9)) ||
         (dLt >= 24 && dRt >= 24)
       ) {
         edgeV[rRow + rx] = 1;
@@ -958,8 +1078,8 @@ export function detectLegendBoxesSync(
     const { l, t, r, b } = cand;
     const bw = r - l;
     const bh = b - t;
-    const cornerSkipX = Math.min(6, Math.floor(bw * 0.08));
-    const cornerSkipY = Math.min(6, Math.floor(bh * 0.08));
+    const cornerSkipX = Math.min(9, Math.floor(bw * 0.12));
+    const cornerSkipY = Math.min(9, Math.floor(bh * 0.14));
 
     const occT = horizOcc(t, l + cornerSkipX, r - cornerSkipX);
     const occB = horizOcc(b, l + cornerSkipX, r - cornerSkipX);

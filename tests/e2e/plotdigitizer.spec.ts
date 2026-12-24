@@ -3,7 +3,7 @@ import path from 'node:path';
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
 
 const SCREENSHOT_DIR =
-  'C:/Users/manil/.gemini/antigravity/brain/9850116c-beb5-4516-bc84-2bff79875ac3';
+  'C:/Users/manil/.gemini/antigravity/brain/e1492a92-8891-4d5b-a93e-115f11f51dad';
 
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
@@ -1014,6 +1014,384 @@ async function generateFreshMultiPanel2SubplotPng(page: Page): Promise<Buffer> {
   return Buffer.from(base64, 'base64');
 }
 
+interface Stacked2PanelFixture {
+  buffer: Buffer;
+  width: number;
+  height: number;
+  panel1HollowData: Array<{ x: number; y: number }>;
+  panel1LegendDataBox: { xMin: number; xMax: number; yMin: number; yMax: number };
+  panel2RedData: Array<{ x: number; y: number }>;
+  panel2BlueData: Array<{ x: number; y: number }>;
+  panel2BlackData: Array<{ x: number; y: number }>;
+  panel2LegendDataBox: { xMin: number; xMax: number; yMin: number; yMax: number };
+}
+
+/**
+ * Generates a fresh raw stacked 2-panel condensed-matter scientific figure PNG
+ * mirroring real-world publication challenges (zero pre-calibration metadata):
+ * - Tall 740x880 gray-paper (#DCDCDC) layout with shared bottom X-axis (0.00..0.25)
+ * - Panel 1 (top): decimal Y-ticks (13.10..13.35), NO X-ticks directly underneath,
+ *   10 purple hollow circles (○) on a connecting purple curve, interior bordered legend box
+ * - Panel 2 (bottom): 5-char decimal Y-ticks (3.780..3.815), shared X-ticks (0.00..0.25) + X title,
+ *   red, blue, and black filled dots (●) sitting directly on same-color connecting curves,
+ *   interior bordered legend box with decoy red/blue/black dots & text rows
+ */
+async function generateFreshStacked2PanelRealWorldPng(
+  page: Page,
+): Promise<Stacked2PanelFixture> {
+  const width = 740;
+  const height = 880;
+
+  const panel1HollowData = [
+    { x: 0.015, y: 13.145 },
+    { x: 0.04, y: 13.178 },
+    { x: 0.065, y: 13.212 },
+    { x: 0.09, y: 13.242 },
+    { x: 0.115, y: 13.268 },
+    { x: 0.14, y: 13.289 },
+    { x: 0.165, y: 13.305 },
+    { x: 0.19, y: 13.318 },
+    { x: 0.215, y: 13.328 },
+    { x: 0.24, y: 13.334 },
+  ];
+
+  const panel2RedData = [
+    { x: 0.015, y: 3.812 },
+    { x: 0.035, y: 3.81 },
+    { x: 0.055, y: 3.8075 },
+    { x: 0.075, y: 3.8048 },
+    { x: 0.095, y: 3.8022 },
+    { x: 0.115, y: 3.7998 },
+    { x: 0.135, y: 3.7978 },
+  ];
+
+  const panel2BlueData = [
+    { x: 0.015, y: 3.783 },
+    { x: 0.035, y: 3.785 },
+    { x: 0.055, y: 3.7872 },
+    { x: 0.075, y: 3.7895 },
+    { x: 0.095, y: 3.7912 },
+    { x: 0.115, y: 3.7924 },
+    { x: 0.135, y: 3.7932 },
+  ];
+
+  const panel2BlackData = [
+    { x: 0.15, y: 3.7945 },
+    { x: 0.166, y: 3.7928 },
+    { x: 0.182, y: 3.791 },
+    { x: 0.198, y: 3.7892 },
+    { x: 0.214, y: 3.7875 },
+    { x: 0.23, y: 3.7858 },
+    { x: 0.245, y: 3.7842 },
+  ];
+
+  const { dataUrl, panel1LegendDataBox, panel2LegendDataBox } = await page.evaluate(
+    ({ w, h, p1Hollow, p2Red, p2Blue, p2Black }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d')!;
+
+      // Gray paper background (#DCDCDC)
+      ctx.fillStyle = '#DCDCDC';
+      ctx.fillRect(0, 0, w, h);
+
+      const x0 = 116;
+      const x1 = 710;
+      const p1Y0 = 26;
+      const p1Y1 = 398;
+      const p2Y0 = 422;
+      const p2Y1 = 794;
+
+      const xPadL = 24;
+      const xPadR = 24;
+      const toPxX = (x: number) =>
+        x0 + xPadL + (x / 0.25) * (x1 - x0 - xPadL - xPadR);
+      const fromPxX = (px: number) =>
+        ((px - (x0 + xPadL)) / (x1 - x0 - xPadL - xPadR)) * 0.25;
+
+      const p1Pad = 24;
+      const toP1Y = (y: number) =>
+        p1Y1 - p1Pad - ((y - 13.1) / 0.25) * (p1Y1 - p1Y0 - 2 * p1Pad);
+      const fromP1Y = (py: number) =>
+        13.1 + ((p1Y1 - p1Pad - py) / (p1Y1 - p1Y0 - 2 * p1Pad)) * 0.25;
+
+      const p2Pad = 22;
+      const toP2Y = (y: number) =>
+        p2Y1 - p2Pad - ((y - 3.78) / 0.035) * (p2Y1 - p2Y0 - 2 * p2Pad);
+      const fromP2Y = (py: number) =>
+        3.78 + ((p2Y1 - p2Pad - py) / (p2Y1 - p2Y0 - 2 * p2Pad)) * 0.035;
+
+      // Outer spines for Panel 1 & Panel 2
+      ctx.strokeStyle = '#1E1E1E';
+      ctx.lineWidth = 2.0;
+      ctx.strokeRect(x0, p1Y0, x1 - x0, p1Y1 - p1Y0);
+      ctx.strokeRect(x0, p2Y0, x1 - x0, p2Y1 - p2Y0);
+
+      // Panel 1 Y-ticks: 13.10 .. 13.35 (NO X-tick labels directly under Panel 1!)
+      ctx.font = '500 15px "Times New Roman", Georgia, serif';
+      ctx.fillStyle = '#181818';
+      ctx.strokeStyle = '#1E1E1E';
+      ctx.lineWidth = 1.4;
+      for (const [val, label] of [
+        [13.1, '13.10'],
+        [13.15, '13.15'],
+        [13.2, '13.20'],
+        [13.25, '13.25'],
+        [13.3, '13.30'],
+        [13.35, '13.35'],
+      ] as const) {
+        const py = toP1Y(val);
+        ctx.beginPath();
+        ctx.moveTo(x0, py);
+        ctx.lineTo(x0 + 6, py);
+        ctx.moveTo(x1 - 6, py);
+        ctx.lineTo(x1, py);
+        ctx.stroke();
+
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, x0 - 9, py);
+      }
+
+      // Panel 2 Y-ticks: 3.780 .. 3.815
+      for (const [val, label] of [
+        [3.78, '3.780'],
+        [3.785, '3.785'],
+        [3.79, '3.790'],
+        [3.795, '3.795'],
+        [3.8, '3.800'],
+        [3.805, '3.805'],
+        [3.81, '3.810'],
+        [3.815, '3.815'],
+      ] as const) {
+        const py = toP2Y(val);
+        ctx.beginPath();
+        ctx.moveTo(x0, py);
+        ctx.lineTo(x0 + 6, py);
+        ctx.moveTo(x1 - 6, py);
+        ctx.lineTo(x1, py);
+        ctx.stroke();
+
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, x0 - 9, py);
+      }
+
+      // Shared X-ticks: inward notches on both panels, printed labels ONLY under Panel 2
+      for (const [val, label] of [
+        [0.0, '0.00'],
+        [0.05, '0.05'],
+        [0.1, '0.10'],
+        [0.15, '0.15'],
+        [0.2, '0.20'],
+        [0.25, '0.25'],
+      ] as const) {
+        const px = toPxX(val);
+        ctx.beginPath();
+        ctx.moveTo(px, p1Y1 - 6);
+        ctx.lineTo(px, p1Y1);
+        ctx.moveTo(px, p2Y0);
+        ctx.lineTo(px, p2Y0 + 6);
+        ctx.moveTo(px, p2Y1 - 6);
+        ctx.lineTo(px, p2Y1);
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(label, px, p2Y1 + 9);
+      }
+
+      // Axis titles (kept outside tick gutter, bottom X-title near bottom edge to verify safe-fit)
+      ctx.font = '600 15px "Times New Roman", Georgia, serif';
+      ctx.fillStyle = '#181818';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Doping concentration x', (x0 + x1) / 2, 850);
+
+      ctx.save();
+      ctx.translate(22, (p1Y0 + p1Y1) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText('c (A)', 0, 0);
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(22, (p2Y0 + p2Y1) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText('a*, b*, a (A)', 0, 0);
+      ctx.restore();
+
+      // --- Panel 1 Data: Purple hollow circles (○) on a connecting purple line ---
+      const purple = '#6B2D9E';
+      ctx.strokeStyle = purple;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      p1Hollow.forEach((pt, i) => {
+        const px = toPxX(pt.x);
+        const py = toP1Y(pt.y);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+
+      for (const pt of p1Hollow) {
+        const px = toPxX(pt.x);
+        const py = toP1Y(pt.y);
+        ctx.fillStyle = '#DCDCDC';
+        ctx.beginPath();
+        ctx.arc(px, py, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = purple;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(px, py, 6.2, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // --- Panel 1 Interior Bordered Legend Box (bottom-right quadrant) ---
+      const leg1 = { x: 454, y: 248, w: 236, h: 128 };
+      ctx.fillStyle = '#E4E4E4';
+      ctx.fillRect(leg1.x, leg1.y, leg1.w, leg1.h);
+      ctx.strokeStyle = '#6E6E6E';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(leg1.x, leg1.y, leg1.w, leg1.h);
+
+      const leg1Rows = [
+        { y: leg1.y + 28, label: 'Lit. c (300 K)' },
+        { y: leg1.y + 64, label: 'Cu source XRD' },
+        { y: leg1.y + 100, label: 'Co source XRD' },
+      ];
+      ctx.font = '500 13px sans-serif';
+      for (const row of leg1Rows) {
+        // Decoy purple line + hollow circle inside legend box (MUST be excluded!)
+        ctx.strokeStyle = purple;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(leg1.x + 14, row.y);
+        ctx.lineTo(leg1.x + 48, row.y);
+        ctx.stroke();
+        ctx.fillStyle = '#E4E4E4';
+        ctx.beginPath();
+        ctx.arc(leg1.x + 31, row.y, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = purple;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(leg1.x + 31, row.y, 5.8, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = '#1E1E1E';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(row.label, leg1.x + 58, row.y);
+      }
+
+      // --- Panel 2 Data: Red, Blue, and Black filled dots (●) on connecting curves ---
+      const drawDotCurve = (
+        pts: Array<{ x: number; y: number }>,
+        color: string,
+        dotRadius: number,
+        lineWidth: number,
+      ) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lineWidth;
+        ctx.beginPath();
+        pts.forEach((pt, i) => {
+          const px = toPxX(pt.x);
+          const py = toP2Y(pt.y);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        for (const pt of pts) {
+          ctx.beginPath();
+          ctx.arc(toPxX(pt.x), toP2Y(pt.y), dotRadius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      };
+
+      const red = '#C62828';
+      const blue = '#1565C0';
+      const black = '#1C1C1C';
+      drawDotCurve(p2Red, red, 5.4, 2.2);
+      drawDotCurve(p2Blue, blue, 5.4, 2.2);
+      drawDotCurve(p2Black, black, 5.6, 2.4);
+
+      // --- Panel 2 Interior Bordered Legend Box (top-right quadrant) ---
+      const leg2 = { x: 454, y: 440, w: 236, h: 128 };
+      ctx.fillStyle = '#E4E4E4';
+      ctx.fillRect(leg2.x, leg2.y, leg2.w, leg2.h);
+      ctx.strokeStyle = '#6E6E6E';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(leg2.x, leg2.y, leg2.w, leg2.h);
+
+      const leg2Rows = [
+        { y: leg2.y + 28, color: red, label: 'Lit. b* (ortho.)' },
+        { y: leg2.y + 64, color: blue, label: 'Lit. a* (ortho.)' },
+        { y: leg2.y + 100, color: black, label: 'Lit. a (tetra.)' },
+      ];
+      ctx.font = '500 13px sans-serif';
+      for (const row of leg2Rows) {
+        // Decoy red/blue/black line + filled dot inside legend box (MUST be excluded!)
+        ctx.strokeStyle = row.color;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(leg2.x + 14, row.y);
+        ctx.lineTo(leg2.x + 48, row.y);
+        ctx.stroke();
+        ctx.fillStyle = row.color;
+        ctx.beginPath();
+        ctx.arc(leg2.x + 31, row.y, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#1E1E1E';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(row.label, leg2.x + 58, row.y);
+      }
+
+      return {
+        dataUrl: canvas.toDataURL('image/png'),
+        panel1LegendDataBox: {
+          xMin: fromPxX(leg1.x - 2),
+          xMax: fromPxX(leg1.x + leg1.w + 2),
+          yMin: fromP1Y(leg1.y + leg1.h + 2),
+          yMax: fromP1Y(leg1.y - 2),
+        },
+        panel2LegendDataBox: {
+          xMin: fromPxX(leg2.x - 2),
+          xMax: fromPxX(leg2.x + leg2.w + 2),
+          yMin: fromP2Y(leg2.y + leg2.h + 2),
+          yMax: fromP2Y(leg2.y - 2),
+        },
+      };
+    },
+    {
+      w: width,
+      h: height,
+      p1Hollow: panel1HollowData,
+      p2Red: panel2RedData,
+      p2Blue: panel2BlueData,
+      p2Black: panel2BlackData,
+    },
+  );
+
+  const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+  return {
+    buffer: Buffer.from(base64, 'base64'),
+    width,
+    height,
+    panel1HollowData,
+    panel1LegendDataBox,
+    panel2RedData,
+    panel2BlueData,
+    panel2BlackData,
+    panel2LegendDataBox,
+  };
+}
+
 /**
  * Finds the viewport coordinates of a rendered blue curve pixel (#0072B2) on the canvas
  * so clicks are pixel-exact regardless of zoom/pan rounding.
@@ -1464,6 +1842,331 @@ test.describe('PlotDigitizer Effortless Automatic & Manual Extraction + Scientif
     await expect(assistBanner).toContainText('Y 0..10');
 
     monitor.assertClean('ocr-test-c-multipanel');
+  });
+
+  test('Real-World Stacked 2-Panel Gray-Paper Figure: Shared X-Axis OCR, Hollow Circles on Line, Dots on Curves, Interior Black Swatch, Legend Exclusion, Zero Spiderweb & Safe-Fit', async ({
+    page,
+  }) => {
+    const monitor = attachRuntimeMonitors(page);
+
+    await page.goto('/', { waitUntil: 'networkidle' });
+    await waitForFontsAndRender(page);
+
+    const welcomeSection = page.locator('section[aria-label="Open a scientific figure"]');
+    await expect(welcomeSection).toBeVisible();
+
+    const fixture = await generateFreshStacked2PanelRealWorldPng(page);
+    await welcomeSection.locator('input[type="file"]').setInputFiles({
+      name: 'raw-stacked-2panel-gray-paper.png',
+      mimeType: 'image/png',
+      buffer: fixture.buffer,
+    });
+    await expect(welcomeSection).toBeHidden();
+
+    const assistBanner = page.locator('[aria-label="Automatic axis detection offer"]');
+    const inspector = page.locator('aside[aria-label="Precision metrology inspector"]');
+    const inspectorTabs = inspector.getByRole('radiogroup', { name: 'Inspector sections' });
+    const dockPill = page.locator('.studio-dock-pill');
+    const zoomPill = page.locator('.studio-zoom-wrap');
+    const dataPill = page.getByRole('button', { name: 'Open Data and Fit sheet' });
+
+    // 1. Panel 1 automatically inherits shared X ticks (X 0..0.25) from Panel 2 + reads decimal Y (13.1..13.35)
+    await expect(assistBanner).toBeVisible({ timeout: 12_000 });
+    await expect(assistBanner).toContainText('Axes & values read:');
+    await expect(assistBanner).toContainText('X 0..0.25');
+    await expect(assistBanner).toContainText('Y 13.1..13.35');
+    await expect(assistBanner.locator('span', { hasText: /^log$/ })).toHaveCount(0);
+
+    const bannerPanelGroup = assistBanner.getByRole('group', { name: 'Detected plot panels' });
+    await expect(bannerPanelGroup).toBeVisible();
+    await expect(bannerPanelGroup.getByRole('button', { name: 'Panel 1' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(bannerPanelGroup.getByRole('button', { name: 'Panel 2' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+
+    // Verify safe-area fitToView keeps the entire tall stacked figure (including bottom X-axis title) clear of the bottom dock
+    await page.waitForTimeout(300);
+    const plate = await getFigurePlateTransform(page, fixture.width, fixture.height);
+    const plateBottom = plate.plateTop + fixture.height * plate.zoomY;
+    const dockBox = await dockPill.boundingBox();
+    expect(dockBox, 'Bottom dock should have a bounding box').not.toBeNull();
+    expect(
+      plateBottom,
+      `Tall stacked figure bottom (${plateBottom.toFixed(1)}px) must clear bottom floating dock top (${dockBox!.y.toFixed(1)}px)`,
+    ).toBeLessThanOrEqual(dockBox!.y + 2);
+
+    // 2. Switch to Extract -> Scatter mode -> click Detect all dot series on Panel 1
+    await inspectorTabs.getByRole('radio', { name: 'Extract' }).click();
+    const modeGroup = inspector.getByRole('radiogroup', { name: 'Extraction mode' });
+    await modeGroup.getByRole('radio', { name: 'Scatter' }).click();
+    await expect(modeGroup.getByRole('radio', { name: 'Scatter' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+
+    // Wait for Panel 1 scoped palette (must show purple hollow-circle series swatch)
+    await expect(
+      inspector.locator('button[aria-label^="Select color #"]').first(),
+    ).toBeVisible({ timeout: 10_000 });
+
+    const detectAllDotsBtn = inspector.getByRole('button', { name: 'Detect all dot series' });
+    await expect(detectAllDotsBtn).toBeVisible();
+    await detectAllDotsBtn.click();
+
+    // Wait for Panel 1 auto-calibration + hollow-circle extraction commit
+    await expect(assistBanner).toBeHidden({ timeout: 12_000 });
+    await expect(page.locator('.studio-workflow-pill [aria-label="Calibrated"]')).toBeVisible({
+      timeout: 10_000,
+    });
+    const postCommitBar = page.locator('[aria-label="Saved points next steps"]');
+    await expect(postCommitBar).toBeVisible({ timeout: 12_000 });
+
+    // Verify Panel 1 extracted points in Data & Fit: exact 10/10 hollow circles, ZERO legend hits, ZERO Panel 2 leakage
+    const seriesSelect = inspector.getByLabel('Active data series');
+    await expect.poll(async () => seriesSelect.locator('option').count()).toBe(1);
+
+    await dataPill.click();
+    const dataSheet = page.locator('section[aria-label="Data table and verification chart"]');
+    await expect(dataSheet).toBeVisible();
+
+    const p1Coords = await dataSheet.locator('tbody tr').evaluateAll((rows) =>
+      rows.map((tr) => {
+        const xInp = tr.querySelector('input[aria-label*="X value"]') as HTMLInputElement | null;
+        const yInp = tr.querySelector('input[aria-label*="Y value"]') as HTMLInputElement | null;
+        return {
+          x: xInp ? Number(xInp.value) : Number.NaN,
+          y: yInp ? Number(yInp.value) : Number.NaN,
+        };
+      }),
+    );
+
+    expect(
+      p1Coords.length,
+      `Expected exact ${fixture.panel1HollowData.length} hollow circles in Panel 1 (zero legend hits, zero Panel 2 leakage), got ${p1Coords.length}: ${JSON.stringify(p1Coords)}`,
+    ).toBe(fixture.panel1HollowData.length);
+
+    for (const pt of p1Coords) {
+      expect(pt.x, `Panel 1 point X=${pt.x} out of [0, 0.25]`).toBeGreaterThanOrEqual(-0.005);
+      expect(pt.x, `Panel 1 point X=${pt.x} out of [0, 0.25]`).toBeLessThanOrEqual(0.255);
+      expect(pt.y, `Panel 1 point Y=${pt.y} leaked outside Panel 1 [13.10, 13.35]`).toBeGreaterThanOrEqual(13.09);
+      expect(pt.y, `Panel 1 point Y=${pt.y} out of Panel 1 [13.10, 13.35]`).toBeLessThanOrEqual(13.36);
+
+      const inLegend =
+        pt.x >= fixture.panel1LegendDataBox.xMin &&
+        pt.x <= fixture.panel1LegendDataBox.xMax &&
+        pt.y >= fixture.panel1LegendDataBox.yMin &&
+        pt.y <= fixture.panel1LegendDataBox.yMax;
+      expect(
+        inLegend,
+        `Panel 1 legend box leak detected at (${pt.x.toFixed(4)}, ${pt.y.toFixed(4)})`,
+      ).toBe(false);
+    }
+
+    // Verify every single ground-truth hollow circle was accurately recovered
+    for (const exp of fixture.panel1HollowData) {
+      const closest = p1Coords.reduce((best, cur) => {
+        const d = Math.hypot((cur.x - exp.x) / 0.25, (cur.y - exp.y) / 0.25);
+        return d < best ? d : best;
+      }, Infinity);
+      expect(
+        closest,
+        `Missing Panel 1 hollow circle near (${exp.x}, ${exp.y}); normalized dist=${closest.toFixed(4)}`,
+      ).toBeLessThan(0.025);
+    }
+
+    await dataSheet.getByRole('button', { name: 'Close Data and Fit sheet' }).click();
+    await expect(dataSheet).toBeHidden();
+    await dismissToastIfPresent(page);
+    await page.waitForTimeout(260);
+
+    await assertNoCollisions(
+      [
+        { name: 'Top Workflow Pill', locator: page.locator('.studio-workflow-pill') },
+        { name: 'Post-Commit Next Steps Bar', locator: postCommitBar },
+        { name: 'Floating Inspector', locator: inspector },
+        { name: 'Bottom-Left Zoom Pill', locator: zoomPill },
+        { name: 'Bottom-Center Tool Dock', locator: dockPill },
+        { name: 'Bottom-Right Data Pill', locator: dataPill },
+      ],
+      '01-realplot-panel1-hollow',
+    );
+    await runSpatialDesignAudit(page, '01-realplot-panel1-hollow');
+
+    // Screenshot 01: Panel 1 hollow purple circles cleanly detected, zero legend hits, zero spiderweb lines, zero X-axis clipping
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, '01-realplot-panel1-hollow.png'),
+      fullPage: false,
+    });
+
+    // 3. Reload cleanly with the same stacked 2-panel figure -> switch to Panel 2 -> verify OCR, black swatch & filled dots on curves
+    await page.goto('/', { waitUntil: 'networkidle' });
+    await waitForFontsAndRender(page);
+    await expect(welcomeSection).toBeVisible();
+    await welcomeSection.locator('input[type="file"]').setInputFiles({
+      name: 'raw-stacked-2panel-gray-paper.png',
+      mimeType: 'image/png',
+      buffer: fixture.buffer,
+    });
+    await expect(welcomeSection).toBeHidden();
+
+    await expect(assistBanner).toBeVisible({ timeout: 12_000 });
+    await expect(assistBanner).toContainText('X 0..0.25');
+    await expect(assistBanner).toContainText('Y 13.1..13.35');
+
+    // Click Panel 2 in the floating offer banner
+    const panel2Btn = bannerPanelGroup.getByRole('button', { name: 'Panel 2' });
+    await panel2Btn.click();
+    await expect(panel2Btn).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
+    await expect(assistBanner).toContainText('X 0..0.25', { timeout: 10_000 });
+    await expect(assistBanner).toContainText('Y 3.78..3.815', { timeout: 10_000 });
+
+    // Switch to Extract -> Scatter mode & verify Panel 2 scoped palette includes interior black curve swatch + red + blue
+    await inspectorTabs.getByRole('radio', { name: 'Extract' }).click();
+    await modeGroup.getByRole('radio', { name: 'Scatter' }).click();
+
+    await expect
+      .poll(
+        async () => {
+          const labels = await inspector
+            .locator('button[aria-label^="Select color #"]')
+            .evaluateAll((btns) => btns.map((b) => b.getAttribute('aria-label') ?? ''));
+          let hasRed = false;
+          let hasBlue = false;
+          let hasDarkNeutral = false;
+          for (const lbl of labels) {
+            const m = lbl.match(/#([0-9a-f]{6})/i);
+            if (!m) continue;
+            const hex = m[1]!;
+            const r = Number.parseInt(hex.slice(0, 2), 16);
+            const g = Number.parseInt(hex.slice(2, 4), 16);
+            const b = Number.parseInt(hex.slice(4, 6), 16);
+            if (r > 130 && r - g > 60 && r - b > 60) hasRed = true;
+            if (b > 130 && b - r > 60) hasBlue = true;
+            const maxC = Math.max(r, g, b);
+            const minC = Math.min(r, g, b);
+            if (maxC < 95 && maxC - minC < 24) hasDarkNeutral = true;
+          }
+          return { hasRed, hasBlue, hasDarkNeutral, labels };
+        },
+        { timeout: 12_000 },
+      )
+      .toMatchObject({ hasRed: true, hasBlue: true, hasDarkNeutral: true });
+
+    // Click Detect all dot series on Panel 2 -> calibrates Panel 2 (X 0..0.25, Y 3.78..3.815) & extracts red, blue, and black dots!
+    await expect(detectAllDotsBtn).toBeVisible();
+    await detectAllDotsBtn.click();
+
+    await expect(assistBanner).toBeHidden({ timeout: 12_000 });
+    await expect(page.locator('.studio-workflow-pill [aria-label="Calibrated"]')).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(postCommitBar).toBeVisible({ timeout: 15_000 });
+    await expect(postCommitBar).toContainText('3 series');
+
+    await expect.poll(async () => seriesSelect.locator('option').count(), { timeout: 10_000 }).toBe(3);
+
+    // Inspect every extracted series in Data & Fit -> verify red/blue/black dots cleanly recovered with ZERO legend hits & ZERO Panel 1 leakage
+    const p2SeriesValues = await seriesSelect.locator('option').evaluateAll((opts) =>
+      opts.map((o) => (o as HTMLOptionElement).value),
+    );
+    const allP2Points: Array<{ x: number; y: number }> = [];
+
+    for (const dsVal of p2SeriesValues) {
+      await seriesSelect.selectOption(dsVal);
+      await dataPill.click();
+      await expect(dataSheet).toBeVisible();
+      const rows = await dataSheet.locator('tbody tr').evaluateAll((trs) =>
+        trs.map((tr) => {
+          const xInp = tr.querySelector('input[aria-label*="X value"]') as HTMLInputElement | null;
+          const yInp = tr.querySelector('input[aria-label*="Y value"]') as HTMLInputElement | null;
+          return {
+            x: xInp ? Number(xInp.value) : Number.NaN,
+            y: yInp ? Number(yInp.value) : Number.NaN,
+          };
+        }),
+      );
+      expect(
+        rows.length,
+        `Expected 7 dots in each Panel 2 series, got ${rows.length}`,
+      ).toBe(7);
+      allP2Points.push(...rows);
+      await dataSheet.getByRole('button', { name: 'Close Data and Fit sheet' }).click();
+      await expect(dataSheet).toBeHidden();
+    }
+
+    const expectedP2All = [
+      ...fixture.panel2RedData,
+      ...fixture.panel2BlueData,
+      ...fixture.panel2BlackData,
+    ];
+    expect(
+      allP2Points.length,
+      `Expected exact ${expectedP2All.length} dots across red/blue/black series in Panel 2`,
+    ).toBe(expectedP2All.length);
+
+    for (const pt of allP2Points) {
+      expect(pt.x, `Panel 2 point X=${pt.x} out of [0, 0.25]`).toBeGreaterThanOrEqual(-0.005);
+      expect(pt.x, `Panel 2 point X=${pt.x} out of [0, 0.25]`).toBeLessThanOrEqual(0.255);
+      expect(pt.y, `Panel 2 point Y=${pt.y} out of [3.780, 3.815]`).toBeGreaterThanOrEqual(3.778);
+      expect(pt.y, `Panel 2 point Y=${pt.y} leaked outside Panel 2 [3.780, 3.815]`).toBeLessThanOrEqual(3.817);
+
+      const inLegend =
+        pt.x >= fixture.panel2LegendDataBox.xMin &&
+        pt.x <= fixture.panel2LegendDataBox.xMax &&
+        pt.y >= fixture.panel2LegendDataBox.yMin &&
+        pt.y <= fixture.panel2LegendDataBox.yMax;
+      expect(
+        inLegend,
+        `Panel 2 legend box leak detected at (${pt.x.toFixed(4)}, ${pt.y.toFixed(4)})`,
+      ).toBe(false);
+    }
+
+    for (const exp of expectedP2All) {
+      const closest = allP2Points.reduce((best, cur) => {
+        const d = Math.hypot((cur.x - exp.x) / 0.25, (cur.y - exp.y) / 0.035);
+        return d < best ? d : best;
+      }, Infinity);
+      expect(
+        closest,
+        `Missing Panel 2 filled dot near (${exp.x}, ${exp.y}); normalized dist=${closest.toFixed(4)}`,
+      ).toBeLessThan(0.03);
+    }
+
+    // Verify Panel 2 calibrated bounds in Calibrate tab (X 0..0.25, Y 3.78..3.815)
+    await inspectorTabs.getByRole('radio', { name: 'Calibrate' }).click();
+    expect(Number(await inspector.getByLabel('Left X1 X value').inputValue())).toBeCloseTo(0, 2);
+    expect(Number(await inspector.getByLabel('Right X2 X value').inputValue())).toBeCloseTo(0.25, 2);
+    expect(Number(await inspector.getByLabel('Bottom Y1 Y value').inputValue())).toBeCloseTo(3.78, 3);
+    expect(Number(await inspector.getByLabel('Top Y2 Y value').inputValue())).toBeCloseTo(3.815, 3);
+    await inspectorTabs.getByRole('radio', { name: 'Extract' }).click();
+
+    await dismissToastIfPresent(page);
+    await page.waitForTimeout(260);
+
+    await assertNoCollisions(
+      [
+        { name: 'Top Workflow Pill', locator: page.locator('.studio-workflow-pill') },
+        { name: 'Post-Commit Next Steps Bar', locator: postCommitBar },
+        { name: 'Floating Inspector', locator: inspector },
+        { name: 'Bottom-Left Zoom Pill', locator: zoomPill },
+        { name: 'Bottom-Center Tool Dock', locator: dockPill },
+        { name: 'Bottom-Right Data Pill', locator: dataPill },
+      ],
+      '02-realplot-panel2-dots',
+    );
+    await runSpatialDesignAudit(page, '02-realplot-panel2-dots');
+
+    // Screenshot 02: Panel 2 blue/red/black filled dots on curves cleanly extracted, black swatch visible, zero legend hits, zero spiderweb lines, zero X-axis clipping
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, '02-realplot-panel2-dots.png'),
+      fullPage: false,
+    });
+
+    monitor.assertClean('real-world-stacked-2panel-gray-paper');
   });
 
   test('Effortless 1-Click Auto-Classification: Log-Log Scatter + Auto Error Bars (Enter Commit & Power-Law R² >= 0.95) and Grouped Bars', async ({

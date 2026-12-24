@@ -71,20 +71,22 @@ function formatCompactCoord(v: number): string {
   return Number(v.toPrecision(3)).toString();
 }
 
-function countDistinctChromaticCurves(
+function countDistinctExtractableSeries(
   palette: PaletteSwatch[],
   backgroundRgb: RgbColor | null,
+  includeInteriorDarkInk: boolean,
 ): number {
   const bgLab = backgroundRgb ? rgbToLab(backgroundRgb) : null;
-  const kept: Array<{ lab: ReturnType<typeof rgbToLab>; hueDeg: number }> = [];
+  const kept: Array<{ lab: ReturnType<typeof rgbToLab>; hueDeg: number; chroma: number }> = [];
+  let maxChromaticPixels = 0;
 
   for (const sw of palette) {
-    if (sw.role === 'background' || sw.role === 'neutral') continue;
+    if (sw.role === 'background') continue;
     const lab = rgbToLab(sw.rgb);
     const chroma = Math.hypot(lab.a, lab.b);
     const distBg = bgLab ? deltaE76(lab, bgLab) : 999;
-    // Exclude near-white background, near-black axes, and neutral grays
-    if (lab.L > 90 || distBg < 14 || chroma < 14 || (lab.L < 14 && chroma < 18)) {
+    // Vivid chromatic curves / dot series
+    if (lab.L > 90 || distBg < 14 || chroma < 14 || (lab.L < 22 && chroma < 18)) {
       continue;
     }
     const hueDeg = ((Math.atan2(lab.b, lab.a) * 180) / Math.PI + 360) % 360;
@@ -95,8 +97,32 @@ function countDistinctChromaticCurves(
       return hueDiff < 20 && Math.abs(lab.L - prev.lab.L) < 22;
     });
     if (!duplicate) {
-      kept.push({ lab, hueDeg });
+      kept.push({ lab, hueDeg, chroma });
+      if (sw.pixelCount > maxChromaticPixels) {
+        maxChromaticPixels = sw.pixelCount;
+      }
       if (kept.length >= 5) break;
+    }
+  }
+
+  // Count at most one genuine interior dark/black curve or dot series when palette is panel-scoped
+  if (includeInteriorDarkInk && kept.length < 5) {
+    const minDarkPixels =
+      kept.length > 0 ? Math.max(80, Math.round(maxChromaticPixels * 0.12)) : 40;
+    const hasInteriorDark = palette.some((sw) => {
+      if (sw.role === 'background' || sw.pixelCount < minDarkPixels) return false;
+      const lab = rgbToLab(sw.rgb);
+      const chroma = Math.hypot(lab.a, lab.b);
+      const distBg = bgLab ? deltaE76(lab, bgLab) : 100 - lab.L;
+      return (
+        lab.L < 42 &&
+        chroma < 18 &&
+        distBg >= 28 &&
+        !kept.some((prev) => deltaE76(lab, prev.lab) < 22)
+      );
+    });
+    if (hasInteriorDark) {
+      return kept.length + 1;
     }
   }
 
@@ -181,8 +207,21 @@ function isLightColor(c: RgbColor): boolean {
   return lum > 0.62;
 }
 
+function isVeryLightColor(c: RgbColor): boolean {
+  const lum = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
+  return lum > 0.84;
+}
+
+function isDarkColor(c: RgbColor): boolean {
+  const lum = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
+  return lum < 0.26;
+}
+
 export function ExtractTab() {
   const params = useStudioStore((s) => s.project.extractionParams);
+  const axisSystems = useStudioStore((s) => s.project.axisSystems);
+  const activeAxisSystemId = useStudioStore((s) => s.project.activeAxisSystemId);
+  const detectedPlotBoxOffer = useStudioStore((s) => s.detectedPlotBoxOffer);
   const datasets = useStudioStore((s) => s.project.datasets);
   const activeDatasetId = useStudioStore((s) => s.project.activeDatasetId);
   const updateExtractionParams = useStudioStore((s) => s.updateExtractionParams);
@@ -247,15 +286,41 @@ export function ExtractTab() {
     [datasets, activeDatasetId],
   );
 
+  const activeAxis = useMemo(
+    () => axisSystems.find((a) => a.id === activeAxisSystemId) ?? axisSystems[0],
+    [axisSystems, activeAxisSystemId],
+  );
+
+  const hasScopedPanelBox = Boolean(
+    activeAxis?.quality.isValid || detectedPlotBoxOffer,
+  );
+
+  const activeUnappliedPanelNum =
+    !activeAxis?.quality.isValid &&
+    detectedPlotBoxOffer &&
+    (detectedPlotBoxOffer.ocrResult?.panels.length ?? 0) > 1
+      ? (detectedPlotBoxOffer.selectedPanelIndex ?? 0) + 1
+      : null;
+
   const extractMode: ExtractMode = useMemo(() => {
     if (activeTool === 'manual-point') return 'manual';
     if (isMarkerAlgorithm(params.algorithm)) return 'scatter';
     return 'curve';
   }, [activeTool, params.algorithm]);
 
-  const chromaticCurveCount = useMemo(
-    () => countDistinctChromaticCurves(autoPalette, detectedBackgroundRgb),
-    [autoPalette, detectedBackgroundRgb],
+  const extractableSeriesCount = useMemo(
+    () =>
+      countDistinctExtractableSeries(
+        autoPalette,
+        detectedBackgroundRgb,
+        hasScopedPanelBox,
+      ),
+    [autoPalette, detectedBackgroundRgb, hasScopedPanelBox],
+  );
+
+  const totalSavedPoints = useMemo(
+    () => datasets.reduce((sum, ds) => sum + ds.points.length, 0),
+    [datasets],
   );
 
   const recentManualPoints = useMemo(() => {
@@ -748,9 +813,16 @@ export function ExtractTab() {
               {/* Detected Colors + 1-Click Picker */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-[var(--ink-primary)]">
-                    {isScatterMode ? 'Dot color' : 'Curve color'}
-                  </span>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="font-medium text-[var(--ink-primary)]">
+                      {isScatterMode ? 'Dot color' : 'Curve color'}
+                    </span>
+                    {activeUnappliedPanelNum !== null && (
+                      <span className="rams-badge shrink-0 tabular-nums">
+                        Panel {activeUnappliedPanelNum}
+                      </span>
+                    )}
+                  </div>
                   <div className="flex items-center gap-1">
                     <label
                       title="Custom target color"
@@ -759,7 +831,12 @@ export function ExtractTab() {
                       <span
                         aria-hidden="true"
                         className="h-4 w-4 rounded-full border border-[var(--border-strong)]"
-                        style={{ backgroundColor: rgbToHex(primarySwatch) }}
+                        style={{
+                          backgroundColor: rgbToHex(primarySwatch),
+                          boxShadow: isDarkColor(primarySwatch)
+                            ? 'inset 0 0 0 1px rgba(255, 255, 255, 0.28)'
+                            : undefined,
+                        }}
                       />
                       <input
                         type="color"
@@ -799,6 +876,13 @@ export function ExtractTab() {
                           Math.abs(c.b - sw.rgb.b) <= 3,
                       );
                       const lightSwatch = isLightColor(sw.rgb);
+                      const veryLightSwatch = isVeryLightColor(sw.rgb);
+                      const darkSwatch = isDarkColor(sw.rgb);
+                      const swatchRimShadow = darkSwatch
+                        ? 'inset 0 0 0 1.25px rgba(255, 255, 255, 0.30)'
+                        : veryLightSwatch
+                          ? 'inset 0 0 0 1px rgba(17, 18, 20, 0.16)'
+                          : undefined;
                       return (
                         <button
                           key={`${sw.hex}-${idx}`}
@@ -814,14 +898,17 @@ export function ExtractTab() {
                               ? 'scale-105 border-transparent ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--bg-surface)]'
                               : 'border-[var(--border-strong)] hover:scale-105'
                           }`}
-                          style={{ backgroundColor: sw.hex }}
+                          style={{
+                            backgroundColor: sw.hex,
+                            boxShadow: swatchRimShadow,
+                          }}
                         >
                           {isActive && (
                             <Check
                               className={`h-3.5 w-3.5 ${
                                 lightSwatch ? 'text-[#111214]' : 'text-[#ffffff]'
                               }`}
-                              strokeWidth={2.5}
+                              strokeWidth={2.75}
                               aria-hidden="true"
                             />
                           )}
@@ -832,12 +919,16 @@ export function ExtractTab() {
                 </div>
 
                 <div className="space-y-1.5">
-                  {!isScatterMode && chromaticCurveCount >= 2 && (
+                  {!isScatterMode && extractableSeriesCount >= 2 && (
                     <button
                       type="button"
                       onClick={() => void runTraceAllCurves()}
                       disabled={isCvBusy}
-                      title={`Extract all ${chromaticCurveCount} detected chromatic curves into separate series`}
+                      title={
+                        activeUnappliedPanelNum !== null
+                          ? `Extract all ${extractableSeriesCount} detected curves in Panel ${activeUnappliedPanelNum}`
+                          : `Extract all ${extractableSeriesCount} detected curves into separate series`
+                      }
                       className="rams-btn-primary rams-btn-sm flex w-full items-center justify-center gap-1.5"
                     >
                       <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -845,12 +936,16 @@ export function ExtractTab() {
                     </button>
                   )}
 
-                  {isScatterMode && chromaticCurveCount >= 2 && (
+                  {isScatterMode && extractableSeriesCount >= 1 && (
                     <button
                       type="button"
                       onClick={() => void runTraceAllCurves()}
                       disabled={isCvBusy}
-                      title={`Detect all ${chromaticCurveCount} color-coded scatter series automatically`}
+                      title={
+                        activeUnappliedPanelNum !== null
+                          ? `Detect all scatter dot series inside Panel ${activeUnappliedPanelNum}`
+                          : `Detect all ${extractableSeriesCount} scatter dot series automatically`
+                      }
                       className="rams-btn-primary rams-btn-sm flex w-full items-center justify-center gap-1.5"
                     >
                       <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -1176,20 +1271,29 @@ export function ExtractTab() {
               {showMultiCurveShortcut && (
                 <div className="space-y-2 rounded-[10px] bg-[var(--bg-subtle)] p-2.5">
                   <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums">
-                    <span className="font-medium text-[var(--ink-primary)]">
+                    <span className="truncate font-medium text-[var(--ink-primary)]">
                       {activeDataset.name}
                     </span>
-                    <span className="text-[var(--ink-secondary)]">
-                      {activeDataset.points.length} pts saved
+                    <span className="shrink-0 text-[var(--ink-secondary)]">
+                      {activeDataset.points.length}{' '}
+                      {activeDataset.points.length === 1 ? 'pt' : 'pts'} saved
                     </span>
                   </div>
+                  {datasets.length > 1 && (
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)] tabular-nums">
+                      <span>{datasets.length} series total</span>
+                      <span className="font-medium text-[var(--ink-primary)]">
+                        {totalSavedPoints} {totalSavedPoints === 1 ? 'pt' : 'pts'}
+                      </span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={addNextSeriesAndExtract}
                     className="rams-btn-subtle rams-btn-sm w-full bg-[var(--bg-surface)] text-[var(--ink-primary)]"
                   >
                     <Plus className="h-3 w-3" aria-hidden="true" />
-                    <span>Trace another curve</span>
+                    <span>{isScatterMode ? 'Add another dot series' : 'Trace another curve'}</span>
                   </button>
                 </div>
               )}

@@ -44,6 +44,7 @@ import {
   sampleHeatmapLineSync,
 } from './heatmapColorbar.ts';
 import {
+  detectLegendBoxesSync,
   detectPlotBoxSync,
   removeGridSync,
   runInkCheckSync,
@@ -107,8 +108,9 @@ export {
   sampleHeatmapGridSync,
   sampleHeatmapLineSync,
 
-  // Plot-box detection, grid removal & QA ink-check
+  // Plot-box detection, legend detection, grid removal & QA ink-check
   detectPlotBoxSync,
+  detectLegendBoxesSync,
   removeGridSync,
   runInkCheckSync,
 

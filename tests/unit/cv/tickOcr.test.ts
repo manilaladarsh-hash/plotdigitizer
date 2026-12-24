@@ -373,11 +373,22 @@ describe('glyphTemplates: multi-font templates & Euler hole topology', () => {
 
 describe('tickOcr: scientific sample plots & calibration accuracy', () => {
   beforeAll(() => {
-    // Warm up template bank & V8 JIT once so steady-state < 150ms timing never flakes under parallel Vitest CPU load
+    // Warm up template bank & full OCR hot path (panel detection + glyph NCC + RANSAC) once
+    // so steady-state < 150ms timing never flakes under parallel Vitest CPU load.
     getGlyphTemplates();
-    const warm = makeBlankRgba(120, 100);
-    strokeRectPx(warm, 120, 100, 20, 15, 100, 80);
-    autoCalibrateWithOcrSync(warm, 120, 100);
+    const warm = makeBlankRgba(360, 260);
+    strokeRectPx(warm, 360, 260, 60, 24, 320, 200);
+    for (const [i, lbl] of ['0', '5', '10'].entries()) {
+      const px = 60 + (i / 2) * 260;
+      drawTickNotch(warm, 360, 260, px, 200, px, 205);
+      drawBitmapText(warm, 360, 260, lbl, px, 218, { align: 'center', scale: 1.5 });
+    }
+    for (const [i, lbl] of ['0', '50', '100'].entries()) {
+      const py = 200 - (i / 2) * 176;
+      drawTickNotch(warm, 360, 260, 55, py, 60, py);
+      drawBitmapText(warm, 360, 260, lbl, 50, py, { align: 'right', scale: 1.5 });
+    }
+    autoCalibrateWithOcrSync(warm, 360, 260);
   });
 
   it('auto-calibrates xy-multicurve (X: 0..10 linear, Y: 0..100 linear) with < 2% pixelToData error', () => {
@@ -806,5 +817,173 @@ describe('tickOcr: zero-hallucination safety & CVWorkerClient RPC', () => {
     expect(res.xFit?.v2).toBeCloseTo(10, 3);
     expect(res.yFit?.v1).toBeCloseTo(0, 3);
     expect(res.yFit?.v2).toBeCloseTo(100, 3);
+  });
+
+  it('auto-calibrates stacked 2-panel gray-paper (#DCDCDC) LBCO plot with shared X-axis (0.00..0.25) and 5-char decimal Y-ticks (13.10..13.35 & 3.780..3.815)', () => {
+    const W = 740;
+    const H = 860;
+    const grayPaper: RgbColor = { r: 220, g: 220, b: 220 }; // #DCDCDC
+    const rgba = makeBlankRgba(W, H, grayPaper);
+
+    // Vertically aligned Panel 1 (top) and Panel 2 (bottom)
+    const x0 = 115;
+    const x1 = 710;
+    const p1Y0 = 24;
+    const p1Y1 = 396;
+    const p2Y0 = 420;
+    const p2Y1 = 792;
+
+    strokeRectPx(rgba, W, H, x0, p1Y0, x1, p1Y1, DARK_INK, 2);
+    strokeRectPx(rgba, W, H, x0, p2Y0, x1, p2Y1, DARK_INK, 2);
+
+    // Panel 1 Y-ticks: 13.10 .. 13.35 (NO X-ticks under Panel 1!)
+    const p1YTicks: Array<[number, string]> = [
+      [13.1, '13.10'],
+      [13.15, '13.15'],
+      [13.2, '13.20'],
+      [13.25, '13.25'],
+      [13.3, '13.30'],
+      [13.35, '13.35'],
+    ];
+    for (const [val, lbl] of p1YTicks) {
+      const py = p1Y1 - ((val - 13.1) / 0.25) * (p1Y1 - p1Y0 - 40);
+      drawTickNotch(rgba, W, H, x0, py, x0 + 6, py);
+      drawBitmapText(rgba, W, H, lbl, x0 - 8, py, { align: 'right', scale: 1.5, antiAlias: true });
+    }
+
+    // Panel 2 Y-ticks: 3.780 .. 3.815 (5-character decimal labels!)
+    const p2YTicks: Array<[number, string]> = [
+      [3.78, '3.780'],
+      [3.785, '3.785'],
+      [3.79, '3.790'],
+      [3.795, '3.795'],
+      [3.8, '3.800'],
+      [3.805, '3.805'],
+      [3.81, '3.810'],
+      [3.815, '3.815'],
+    ];
+    for (const [val, lbl] of p2YTicks) {
+      const py = p2Y1 - 24 - ((val - 3.78) / 0.035) * (p2Y1 - p2Y0 - 60);
+      drawTickNotch(rgba, W, H, x0, py, x0 + 6, py);
+      drawBitmapText(rgba, W, H, lbl, x0 - 8, py, { align: 'right', scale: 1.5, antiAlias: true });
+    }
+
+    // Shared X-ticks ONLY under Panel 2: 0.00 .. 0.25
+    const xTicks: Array<[number, string]> = [
+      [0.0, '0.00'],
+      [0.05, '0.05'],
+      [0.1, '0.10'],
+      [0.15, '0.15'],
+      [0.2, '0.20'],
+      [0.25, '0.25'],
+    ];
+    for (const [val, lbl] of xTicks) {
+      const px = x0 + 20 + (val / 0.27) * (x1 - x0 - 20);
+      drawTickNotch(rgba, W, H, px, p1Y1 - 6, px, p1Y1);
+      drawTickNotch(rgba, W, H, px, p2Y1 - 6, px, p2Y1);
+      drawBitmapText(rgba, W, H, lbl, px, p2Y1 + 18, { align: 'center', scale: 1.5, antiAlias: true });
+    }
+
+    // Panel 1 (panelIndex = 0) must detect both panels, inherit shared X-axis (0..0.25) onto p1Y1, AND read Y (13.10..13.35)
+    const p1Res = autoCalibrateWithOcrSync(rgba, W, H, 0);
+    expect(p1Res.panels).toHaveLength(2);
+    expect(p1Res.xFit).not.toBeNull();
+    expect(p1Res.yFit).not.toBeNull();
+    expect(p1Res.xFit!.scale).toBe('linear');
+    expect(p1Res.yFit!.scale).toBe('linear');
+    expect(p1Res.xFit!.v1).toBeCloseTo(0, 3);
+    expect(p1Res.xFit!.v2).toBeCloseTo(0.25, 3);
+    expect(Math.abs(p1Res.xFit!.p1.py - p1Y1)).toBeLessThan(3);
+    expect(p1Res.yFit!.v1).toBeCloseTo(13.1, 2);
+    expect(p1Res.yFit!.v2).toBeCloseTo(13.35, 2);
+
+    // Panel 2 (panelIndex = 1) must read X (0..0.25) AND Y (3.780..3.815)
+    const p2Res = autoCalibrateWithOcrSync(rgba, W, H, 1);
+    expect(p2Res.panels).toHaveLength(2);
+    expect(p2Res.xFit).not.toBeNull();
+    expect(p2Res.yFit).not.toBeNull();
+    expect(p2Res.xFit!.v1).toBeCloseTo(0, 3);
+    expect(p2Res.xFit!.v2).toBeCloseTo(0.25, 3);
+    expect(p2Res.yFit!.v1).toBeCloseTo(3.78, 3);
+    expect(p2Res.yFit!.v2).toBeCloseTo(3.815, 3);
+  });
+
+  it('preserves 1px-tall minus signs and tight carets in 13px-style anti-aliased log-log ticks (10^-1..10^2)', () => {
+    const W = 760;
+    const H = 500;
+    const rgba = makeBlankRgba(W, H, { r: 255, g: 255, b: 255 });
+    const x0 = 115;
+    const x1 = 710;
+    const y0 = 48;
+    const y1 = 428;
+    strokeRectPx(rgba, W, H, x0, y0, x1, y1, DARK_INK, 2);
+
+    // Draw tight 13px-like labels with faint anti-aliased bridges between '0', '^', and 1px-tall '-'
+    const drawTightLogLabel = (text: string, anchorX: number, anchorY: number, align: 'center' | 'right') => {
+      // Scale ~1.3 yields ~9px tall digits and 1px tall minus sign '-', with tight 1px AA bridge
+      const scale = 1.3;
+      const gap = 1;
+      const fullH = Math.round(7 * scale);
+      const items: Array<{ ch: string; rows: readonly string[]; pw: number; ph: number; yOff: number }> = [];
+      let totalW = 0;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]!;
+        const rows = getCharBitmap(ch);
+        if (!rows) continue;
+        const bw = rows[0]!.length;
+        const bh = rows.length;
+        const pw = ch === '-' ? 4 : Math.max(2, Math.round(bw * scale));
+        const ph = ch === '-' ? 1 : Math.max(1, Math.round(bh * scale));
+        let yOff = 0;
+        if (ch === '-') yOff = Math.round((fullH - ph) * 0.5);
+        else if (ch === '^') yOff = 0;
+        items.push({ ch, rows, pw, ph, yOff });
+        totalW += pw + (i < text.length - 1 ? gap : 0);
+      }
+      let curX = align === 'center' ? Math.round(anchorX - totalW * 0.5) : Math.round(anchorX - totalW);
+      const topY = Math.round(anchorY - fullH * 0.5);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx]!;
+        const bh = item.rows.length;
+        const bw = item.rows[0]!.length;
+        for (let dy = 0; dy < item.ph; dy++) {
+          const sy = Math.min(bh - 1, Math.floor((dy / item.ph) * bh));
+          const row = item.rows[sy]!;
+          for (let dx = 0; dx < item.pw; dx++) {
+            const sx = Math.min(bw - 1, Math.floor((dx / item.pw) * bw));
+            if (row[sx] === '1') {
+              blendPx(rgba, W, H, curX + dx, topY + item.yOff + dy, DARK_INK, 0.95);
+              // Simulate Chromium 13px anti-aliased fringe (~lumaDelta = 26) bridging adjacent glyphs
+              blendPx(rgba, W, H, curX + dx + 1, topY + item.yOff + dy, DARK_INK, 0.11);
+            }
+          }
+        }
+        curX += item.pw + gap;
+      }
+    };
+
+    for (let i = 0; i < 4; i++) {
+      const px = x0 + (i / 3) * (x1 - x0);
+      drawTickNotch(rgba, W, H, px, y1, px, y1 + 6);
+      drawTightLogLabel(`10^${i}`, px, y1 + 19, 'center');
+    }
+    const yExps = [-1, 0, 1, 2];
+    for (let i = 0; i < yExps.length; i++) {
+      const py = y1 - (i / 3) * (y1 - y0);
+      drawTickNotch(rgba, W, H, x0 - 6, py, x0, py);
+      drawTightLogLabel(`10^${yExps[i]!}`, x0 - 10, py, 'right');
+    }
+
+    const res = autoCalibrateWithOcrSync(rgba, W, H, 0);
+    expect(res.xFit).not.toBeNull();
+    expect(res.yFit).not.toBeNull();
+    expect(res.xFit!.scale).toBe('log10');
+    expect(res.yFit!.scale).toBe('log10');
+    expect(res.xFit!.v1).toBeCloseTo(1, 3);
+    expect(res.xFit!.v2).toBeCloseTo(1000, 1);
+    expect(res.xFit!.inlierCount).toBe(4);
+    expect(res.yFit!.v1).toBeCloseTo(0.1, 3);
+    expect(res.yFit!.v2).toBeCloseTo(100, 1);
+    expect(res.yFit!.inlierCount).toBe(4);
   });
 });

@@ -326,6 +326,210 @@ export interface SkeletonTraceResult {
 }
 
 /**
+ * Fill tiny enclosed hollow-marker holes (e.g. ○, □, △ sitting on a curve) in a fresh working copy
+ * of `binaryMask` prior to Zhang-Suen thinning so hollow markers collapse cleanly onto a single
+ * smooth centerline without generating semicircular ring micro-loops or spurious branch splits.
+ * Large closed loops (hysteresis loops, polar curves) are strictly preserved untouched.
+ */
+function fillSmallHollowMarkerHoles(
+  binaryMask: Uint8Array,
+  width: number,
+  height: number,
+): Uint8Array {
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      if (binaryMask[row + x]! !== 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxX - minX < 4 || maxY - minY < 4) {
+    return binaryMask;
+  }
+
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  const lw = bw + 2;
+  const lh = bh + 2;
+  const localN = lw * lh;
+  const state = new Uint8Array(localN); // 0 = bg, 1 = fg, 2 = exterior bg, 3 = visited hole
+
+  for (let y = minY; y <= maxY; y++) {
+    const gRow = y * width;
+    const lRow = (y - minY + 1) * lw + 1;
+    for (let x = minX; x <= maxX; x++) {
+      if (binaryMask[gRow + x]! !== 0) {
+        state[lRow + (x - minX)] = 1;
+      }
+    }
+  }
+
+  // 4-connected exterior BFS flood-fill from padded border (0, 0)
+  const queue = new Int32Array(localN);
+  let head = 0;
+  let tail = 0;
+  state[0] = 2;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const cur = queue[head++]!;
+    const cx = cur % lw;
+    const cy = (cur - cx) / lw;
+    if (cx > 0 && state[cur - 1] === 0) {
+      state[cur - 1] = 2;
+      queue[tail++] = cur - 1;
+    }
+    if (cx + 1 < lw && state[cur + 1] === 0) {
+      state[cur + 1] = 2;
+      queue[tail++] = cur + 1;
+    }
+    if (cy > 0 && state[cur - lw] === 0) {
+      state[cur - lw] = 2;
+      queue[tail++] = cur - lw;
+    }
+    if (cy + 1 < lh && state[cur + lw] === 0) {
+      state[cur + lw] = 2;
+      queue[tail++] = cur + lw;
+    }
+  }
+
+  // Inspect remaining unvisited (state === 0) enclosed 4-connected holes
+  let out: Uint8Array | null = null;
+  for (let ly = 1; ly < lh - 1; ly++) {
+    const lRow = ly * lw;
+    for (let lx = 1; lx < lw - 1; lx++) {
+      const start = lRow + lx;
+      if (state[start] !== 0) continue;
+
+      let hHead = 0;
+      let hTail = 0;
+      state[start] = 3;
+      queue[hTail++] = start;
+
+      let hMinX = lx;
+      let hMaxX = lx;
+      let hMinY = ly;
+      let hMaxY = ly;
+      let bEdges = 0;
+
+      while (hHead < hTail) {
+        const cur = queue[hHead++]!;
+        const cx = cur % lw;
+        const cy = (cur - cx) / lw;
+        if (cx < hMinX) hMinX = cx;
+        if (cx > hMaxX) hMaxX = cx;
+        if (cy < hMinY) hMinY = cy;
+        if (cy > hMaxY) hMaxY = cy;
+
+        if (state[cur - 1] === 1) bEdges++;
+        else if (state[cur - 1] === 0) {
+          state[cur - 1] = 3;
+          queue[hTail++] = cur - 1;
+        }
+        if (state[cur + 1] === 1) bEdges++;
+        else if (state[cur + 1] === 0) {
+          state[cur + 1] = 3;
+          queue[hTail++] = cur + 1;
+        }
+        if (state[cur - lw] === 1) bEdges++;
+        else if (state[cur - lw] === 0) {
+          state[cur - lw] = 3;
+          queue[hTail++] = cur - lw;
+        }
+        if (state[cur + lw] === 1) bEdges++;
+        else if (state[cur + lw] === 0) {
+          state[cur + lw] = 3;
+          queue[hTail++] = cur + lw;
+        }
+      }
+
+      const holeArea = hTail;
+      const hw = hMaxX - hMinX + 1;
+      const hh = hMaxY - hMinY + 1;
+      const aspect = Math.max(hw, hh) / Math.max(1, Math.min(hw, hh));
+      const perim = Math.max(1, bEdges * (Math.PI / 4));
+      const circ = Math.min(1, (4 * Math.PI * holeArea) / (perim * perim));
+
+      if (holeArea >= 2 && holeArea <= 260 && hw <= 24 && hh <= 24 && aspect <= 2.3 && circ >= 0.3) {
+        if (!out) out = new Uint8Array(binaryMask);
+        for (let k = 0; k < hTail; k++) {
+          const idx = queue[k]!;
+          const cx = idx % lw;
+          const cy = (idx - cx) / lw;
+          const gx = minX + cx - 1;
+          const gy = minY + cy - 1;
+          out[gy * width + gx] = 1;
+        }
+      }
+    }
+  }
+
+  return out ?? binaryMask;
+}
+
+/**
+ * Remove sharp > 125 deg U-turn reversals inside an open (non-closed) trajectory caused by
+ * residual marker-rim spurs or skeleton hairpins, keeping the longer clean continuous section.
+ */
+function pruneSharpUTurns(traj: PixelPoint[]): PixelPoint[] {
+  if (traj.length < 10) return traj;
+
+  // Preserve genuine large closed loops (hysteresis / polar contours)
+  const arcLen = polylineArcLength(traj);
+  const endGap = Math.hypot(
+    traj[0]!.px - traj[traj.length - 1]!.px,
+    traj[0]!.py - traj[traj.length - 1]!.py,
+  );
+  if (arcLen >= 90 && endGap <= Math.max(18, arcLen * 0.16)) {
+    return traj;
+  }
+
+  // cos(125 deg) ~= -0.5736
+  const maxReverseDot = Math.cos((125 * Math.PI) / 180);
+  let cur = traj;
+
+  for (let pass = 0; pass < 3; pass++) {
+    const n = cur.length;
+    if (n < 10) break;
+    const stride = Math.min(5, Math.max(3, Math.floor(n / 10)));
+    let worstIdx = -1;
+    let worstDot = maxReverseDot;
+
+    for (let i = stride; i < n - stride; i++) {
+      const a = cur[i - stride]!;
+      const b = cur[i]!;
+      const c = cur[i + stride]!;
+      const v1x = b.px - a.px;
+      const v1y = b.py - a.py;
+      const v2x = c.px - b.px;
+      const v2y = c.py - b.py;
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 < 2.5 || l2 < 2.5) continue;
+      const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      if (dot < worstDot) {
+        worstDot = dot;
+        worstIdx = i;
+      }
+    }
+
+    if (worstIdx === -1) break;
+    const leftSeg = cur.slice(0, worstIdx + 1);
+    const rightSeg = cur.slice(worstIdx);
+    cur = polylineArcLength(leftSeg) >= polylineArcLength(rightSeg) ? leftSeg : rightSeg;
+  }
+
+  return cur;
+}
+
+/**
  * Trace continuous curves through crossings and dashed gaps from a binary foreground mask.
  */
 export function traceSkeletonCurves(
@@ -334,7 +538,8 @@ export function traceSkeletonCurves(
   height: number,
   options: SkeletonTraceOptions,
 ): SkeletonTraceResult {
-  const skel = zhangSuenThin(binaryMask, width, height);
+  const filledMask = fillSmallHollowMarkerHoles(binaryMask, width, height);
+  const skel = zhangSuenThin(filledMask, width, height);
   const total = width * height;
 
   // Step 1: Compute 8-neighbor degree of every skeleton pixel
@@ -619,6 +824,70 @@ export function traceSkeletonCurves(
     return { trajectories: [], points: [] };
   }
 
+  // Collapse tiny micro-loops (< 40px self-loops / isolated tiny rings) and tiny parallel
+  // double-edge ring cycles (< 45px combined perimeter between the same two junctions)
+  const droppedBranch = new Uint8Array(branches.length);
+  const pairEdgeMap = new Map<string, number[]>();
+
+  for (let i = 0; i < branches.length; i++) {
+    const br = branches[i]!;
+    const arc = polylineArcLength(br.pixels);
+    // Tiny self-loop on a junction
+    if (br.startJunction !== -1 && br.startJunction === br.endJunction && arc < 40) {
+      droppedBranch[i] = 1;
+      continue;
+    }
+    // Tiny isolated closed ring (e.g. detached hollow marker rim)
+    if (br.startJunction === -1 && br.endJunction === -1 && arc < 40 && br.pixels.length >= 4) {
+      const first = br.pixels[0]!;
+      const last = br.pixels[br.pixels.length - 1]!;
+      if (Math.hypot(first.px - last.px, first.py - last.py) <= 3.5) {
+        droppedBranch[i] = 1;
+        continue;
+      }
+    }
+    if (br.startJunction !== -1 && br.endJunction !== -1 && br.startJunction !== br.endJunction) {
+      const a = Math.min(br.startJunction, br.endJunction);
+      const b = Math.max(br.startJunction, br.endJunction);
+      const key = `${a}_${b}`;
+      const list = pairEdgeMap.get(key);
+      if (list) list.push(i);
+      else pairEdgeMap.set(key, [i]);
+    }
+  }
+
+  // Collapse small parallel cycle pairs (upper + lower arc of a hollow circle) into 1 chord
+  for (const edgeIds of pairEdgeMap.values()) {
+    if (edgeIds.length !== 2) continue;
+    const b0 = branches[edgeIds[0]!]!;
+    const b1 = branches[edgeIds[1]!]!;
+    const perim = polylineArcLength(b0.pixels) + polylineArcLength(b1.pixels);
+    if (perim < 48) {
+      // Replace b0 with clean direct chord between the two junction centers and drop b1
+      const pStart = junctionCenters[b0.startJunction]!;
+      const pEnd = junctionCenters[b0.endJunction]!;
+      const mid: PixelPoint = {
+        px: 0.5 * (pStart.px + pEnd.px),
+        py: 0.5 * (pStart.py + pEnd.py),
+      };
+      b0.pixels = [pStart, mid, pEnd];
+      droppedBranch[edgeIds[1]!] = 1;
+    }
+  }
+
+  const activeBranches: SkeletonBranch[] = [];
+  for (let i = 0; i < branches.length; i++) {
+    if (droppedBranch[i] !== 0) continue;
+    const br = branches[i]!;
+    activeBranches.push({ ...br, id: activeBranches.length });
+  }
+  branches.length = 0;
+  for (const br of activeBranches) branches.push(br);
+
+  if (branches.length === 0) {
+    return { trajectories: [], points: [] };
+  }
+
   // Step 4: Junction Turning-Angle Curvature Continuity Resolver
   // Represent each branch end as port = 2*branchId + (0 for start, 1 for end)
   const portPair = new Int32Array(branches.length * 2);
@@ -830,13 +1099,16 @@ export function traceSkeletonCurves(
     }
   }
 
-  // Orient each trajectory consistently left-to-right (increasing px) if mostly horizontal
-  trajectories = trajectories.map((traj) => {
-    if (traj.length >= 2 && traj[0]!.px > traj[traj.length - 1]!.px) {
-      return traj.slice().reverse();
-    }
-    return traj;
-  });
+  // Prune sharp > 125 deg U-turn reversals and orient each trajectory consistently left-to-right
+  trajectories = trajectories
+    .map((traj) => pruneSharpUTurns(traj))
+    .filter((traj) => traj.length >= 2)
+    .map((traj) => {
+      if (traj.length >= 2 && traj[0]!.px > traj[traj.length - 1]!.px) {
+        return traj.slice().reverse();
+      }
+      return traj;
+    });
 
   // Refine along normal centerline and smooth
   const weightField = options.weights ?? binaryMask;
@@ -848,8 +1120,8 @@ export function traceSkeletonCurves(
     });
 
   // If seedPoint is provided, pick the single continuous trajectory closest to seedPoint;
-  // otherwise sort by descending arc length and filter tiny isolated legend-swatch stubs
-  // when a dominant curve is present (preserving genuine multi-curve and dashed trajectories).
+  // otherwise sort by descending arc length, filter tiny isolated legend-swatch stubs and
+  // redundant micro-branches shadowed by a dominant curve, and order disjoint XY fragments left-to-right.
   let selected = refined;
   if (options.seedPoint && refined.length > 1) {
     let bestIdx = 0;
@@ -866,17 +1138,58 @@ export function traceSkeletonCurves(
     selected = [refined[bestIdx]!];
   } else if (refined.length > 1) {
     const ranked = refined
-      .map((traj) => ({ traj, arcLen: polylineArcLength(traj) }))
+      .map((traj) => {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        for (const p of traj) {
+          if (p.px < minX) minX = p.px;
+          if (p.px > maxX) maxX = p.px;
+        }
+        return { traj, arcLen: polylineArcLength(traj), minX, maxX };
+      })
       .sort((a, b) => b.arcLen - a.arcLen);
+
     const maxArc = ranked[0]!.arcLen;
+    let candidates = ranked;
     if (maxArc >= 140) {
       const kept = ranked.filter(
         (item) => item.arcLen >= 48 || item.arcLen >= maxArc * 0.12,
       );
-      selected = (kept.length > 0 ? kept : [ranked[0]!]).map((item) => item.traj);
-    } else {
-      selected = ranked.map((item) => item.traj);
+      candidates = kept.length > 0 ? kept : [ranked[0]!];
     }
+
+    // Drop short micro-excursion fragments completely shadowed within <= 12 px of a much longer trajectory
+    const nonShadowed: typeof candidates = [];
+    for (const item of candidates) {
+      let shadowed = false;
+      for (const dom of nonShadowed) {
+        if (dom.arcLen < item.arcLen * 2.2) continue;
+        if (item.minX < dom.minX - 6 || item.maxX > dom.maxX + 6) continue;
+        let nearCount = 0;
+        const step = Math.max(1, Math.floor(item.traj.length / 12));
+        let checked = 0;
+        for (let k = 0; k < item.traj.length; k += step) {
+          checked++;
+          const pt = item.traj[k]!;
+          let bestD = Infinity;
+          for (let m = 0; m < dom.traj.length; m += 2) {
+            const dp = dom.traj[m]!;
+            const d = Math.hypot(pt.px - dp.px, pt.py - dp.py);
+            if (d < bestD) bestD = d;
+          }
+          if (bestD <= 12) nearCount++;
+        }
+        if (checked > 0 && nearCount / checked >= 0.8) {
+          shadowed = true;
+          break;
+        }
+      }
+      if (!shadowed) nonShadowed.push(item);
+    }
+
+    // Order single-valued non-overlapping fragments cleanly left-to-right to prevent backward zigzag chords
+    nonShadowed.sort((a, b) => a.minX - b.minX);
+    selected = nonShadowed.map((item) => item.traj);
   }
 
   // Resample each selected trajectory and convert to ExtractedCandidatePoint

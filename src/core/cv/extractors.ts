@@ -15,6 +15,7 @@ import type {
 } from '../../types/domain.ts';
 import type { ExtractedCandidatePoint } from '../../types/worker.ts';
 import { projectDataToPixel, projectPixelToData } from './axisProjection.ts';
+import { detectLegendBoxesSync } from './autoAxesAndGrid.ts';
 import {
   compileColorFilter,
   estimateBackgroundRgb,
@@ -23,6 +24,7 @@ import {
   rgbToLab,
 } from './colorSpace.ts';
 import {
+  applyBoxMask,
   applyPolygonMask,
   createMask,
   hasActiveMaskPixels,
@@ -55,13 +57,48 @@ function segmentForeground(
   const hasUserMask = hasActiveMaskPixels(userMask) && userMask!.length === total;
 
   let plotMask: Uint8Array | null = null;
-  if (params.clipToPlotBox && plotBoxPolygon && plotBoxPolygon.length >= 3) {
+  if (params.clipToPlotBox !== false && plotBoxPolygon && plotBoxPolygon.length >= 3) {
     plotMask = createMask(width, height);
     const poly =
       params.plotBoxMarginPx !== 0
         ? offsetPolygon(plotBoxPolygon, params.plotBoxMarginPx)
         : plotBoxPolygon;
     applyPolygonMask(plotMask, width, height, poly, false);
+
+    // Automatically detect bordered legend boxes strictly inside the plot frame and zero them
+    // out (with 2px safety margin) so legend symbols never pollute extracted curves or dots.
+    let pMinX = Infinity;
+    let pMaxX = -Infinity;
+    let pMinY = Infinity;
+    let pMaxY = -Infinity;
+    for (const pt of plotBoxPolygon) {
+      if (pt.px < pMinX) pMinX = pt.px;
+      if (pt.px > pMaxX) pMaxX = pt.px;
+      if (pt.py < pMinY) pMinY = pt.py;
+      if (pt.py > pMaxY) pMaxY = pt.py;
+    }
+    if (pMaxX - pMinX >= 70 && pMaxY - pMinY >= 55) {
+      const legendBoxes = detectLegendBoxesSync(rgba, width, height, {
+        x: pMinX,
+        y: pMinY,
+        width: pMaxX - pMinX,
+        height: pMaxY - pMinY,
+      });
+      for (const lb of legendBoxes) {
+        applyBoxMask(
+          plotMask,
+          width,
+          height,
+          {
+            x: lb.x - 2,
+            y: lb.y - 2,
+            width: lb.width + 4,
+            height: lb.height + 4,
+          },
+          true,
+        );
+      }
+    }
   }
 
   let roiClipMask: Uint8Array | null = null;
@@ -902,6 +939,560 @@ function extractMarkerCoresFromComponent(
   return extracted;
 }
 
+/**
+ * Exact 1D squared Euclidean Distance Transform (Felzenszwalb & Huttenlocher, 2012) in O(n).
+ */
+function edt1d(
+  f: Float64Array,
+  n: number,
+  out: Float64Array,
+  v: Int32Array,
+  z: Float64Array,
+): void {
+  let k = 0;
+  v[0] = 0;
+  z[0] = -Infinity;
+  z[1] = Infinity;
+
+  for (let q = 1; q < n; q++) {
+    const fq = f[q]!;
+    let s = (fq + q * q - (f[v[k]!]! + v[k]! * v[k]!)) / (2 * q - 2 * v[k]!);
+    while (k > 0 && s <= z[k]!) {
+      k--;
+      s = (fq + q * q - (f[v[k]!]! + v[k]! * v[k]!)) / (2 * q - 2 * v[k]!);
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = Infinity;
+  }
+
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1]! < q) k++;
+    const dq = q - v[k]!;
+    out[q] = dq * dq + f[v[k]!]!;
+  }
+}
+
+/**
+ * Compute exact 2D Euclidean Distance Transform `dt` on a binary local grid (`1 = fg, 0 = bg`).
+ * Returns Float32Array where `dt[i]` is the exact Euclidean distance to the nearest `0` pixel.
+ */
+function computeExactEdt2d(binary: Uint8Array, lw: number, lh: number): Float32Array {
+  const INF = 1e12;
+  const maxDim = Math.max(lw, lh);
+  const f = new Float64Array(maxDim);
+  const d = new Float64Array(maxDim);
+  const v = new Int32Array(maxDim);
+  const z = new Float64Array(maxDim + 1);
+  const tmp = new Float64Array(lw * lh);
+
+  // Pass 1: vertical columns
+  for (let x = 0; x < lw; x++) {
+    for (let y = 0; y < lh; y++) {
+      f[y] = binary[y * lw + x]! !== 0 ? INF : 0;
+    }
+    edt1d(f, lh, d, v, z);
+    for (let y = 0; y < lh; y++) {
+      tmp[y * lw + x] = d[y]!;
+    }
+  }
+
+  // Pass 2: horizontal rows
+  const dt = new Float32Array(lw * lh);
+  for (let y = 0; y < lh; y++) {
+    const row = y * lw;
+    for (let x = 0; x < lw; x++) {
+      f[x] = tmp[row + x]!;
+    }
+    edt1d(f, lw, d, v, z);
+    for (let x = 0; x < lw; x++) {
+      dt[row + x] = Math.sqrt(d[x]!);
+    }
+  }
+  return dt;
+}
+
+/**
+ * Path B: Detect Hollow / Open Markers (○, □, △, ◇) — BOTH isolated AND connected by a curve!
+ * Finds enclosed 4-connected background holes strictly inside a component's bounding box,
+ * verifies circularity, aspect ratio, >=72% 1-px outer foreground ring, and uniform ring thickness,
+ * then refines the marker center to <0.3 px using hole + anti-aliased inner-rim weights.
+ */
+function extractHollowMarkersFromComponent(
+  field: SegmentedField,
+  width: number,
+  height: number,
+  compPixels: number[],
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  minArea: number,
+  maxArea: number,
+): ExtractedCandidatePoint[] {
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  if (bw < 5 || bh < 5) return [];
+
+  const lw = bw + 2;
+  const lh = bh + 2;
+  const localN = lw * lh;
+  const state = new Uint8Array(localN); // 0 = bg, 1 = fg, 2 = exterior bg, 3 = visited hole
+
+  for (let i = 0; i < compPixels.length; i++) {
+    const p = compPixels[i]!;
+    const px = p % width;
+    const py = (p - px) / width;
+    state[(py - minY + 1) * lw + (px - minX + 1)] = 1;
+  }
+
+  // 4-connected exterior background flood-fill from padded border (0, 0)
+  const q = new Int32Array(localN);
+  let head = 0;
+  let tail = 0;
+  state[0] = 2;
+  q[tail++] = 0;
+  while (head < tail) {
+    const cur = q[head++]!;
+    const cx = cur % lw;
+    const cy = (cur - cx) / lw;
+    if (cx > 0 && state[cur - 1] === 0) {
+      state[cur - 1] = 2;
+      q[tail++] = cur - 1;
+    }
+    if (cx + 1 < lw && state[cur + 1] === 0) {
+      state[cur + 1] = 2;
+      q[tail++] = cur + 1;
+    }
+    if (cy > 0 && state[cur - lw] === 0) {
+      state[cur - lw] = 2;
+      q[tail++] = cur - lw;
+    }
+    if (cy + 1 < lh && state[cur + lw] === 0) {
+      state[cur + lw] = 2;
+      q[tail++] = cur + lw;
+    }
+  }
+
+  const results: ExtractedCandidatePoint[] = [];
+  const ringFlag = new Uint8Array(localN);
+  const dirs8: ReadonlyArray<[number, number]> = [
+    [1, 0],
+    [0.7071, 0.7071],
+    [0, 1],
+    [-0.7071, 0.7071],
+    [-1, 0],
+    [-0.7071, -0.7071],
+    [0, -1],
+    [0.7071, -0.7071],
+  ];
+
+  for (let ly = 1; ly < lh - 1; ly++) {
+    const rowOff = ly * lw;
+    for (let lx = 1; lx < lw - 1; lx++) {
+      const start = rowOff + lx;
+      if (state[start] !== 0) continue;
+
+      let hHead = 0;
+      let hTail = 0;
+      state[start] = 3;
+      q[hTail++] = start;
+
+      let hMinX = lx;
+      let hMaxX = lx;
+      let hMinY = ly;
+      let hMaxY = ly;
+      let bEdges = 0;
+
+      while (hHead < hTail) {
+        const cur = q[hHead++]!;
+        const cx = cur % lw;
+        const cy = (cur - cx) / lw;
+        if (cx < hMinX) hMinX = cx;
+        if (cx > hMaxX) hMaxX = cx;
+        if (cy < hMinY) hMinY = cy;
+        if (cy > hMaxY) hMaxY = cy;
+
+        if (state[cur - 1] === 1) bEdges++;
+        else if (state[cur - 1] === 0) {
+          state[cur - 1] = 3;
+          q[hTail++] = cur - 1;
+        }
+        if (state[cur + 1] === 1) bEdges++;
+        else if (state[cur + 1] === 0) {
+          state[cur + 1] = 3;
+          q[hTail++] = cur + 1;
+        }
+        if (state[cur - lw] === 1) bEdges++;
+        else if (state[cur - lw] === 0) {
+          state[cur - lw] = 3;
+          q[hTail++] = cur - lw;
+        }
+        if (state[cur + lw] === 1) bEdges++;
+        else if (state[cur + lw] === 0) {
+          state[cur + lw] = 3;
+          q[hTail++] = cur + lw;
+        }
+      }
+
+      const holeArea = hTail;
+      if (holeArea < 4 || holeArea > 450) continue;
+      const hw = hMaxX - hMinX + 1;
+      const hh = hMaxY - hMinY + 1;
+      // Reject tiny 1-3px curve-crossing pinholes
+      if (holeArea < 6 && Math.min(hw, hh) < 3) continue;
+
+      const hAspect = Math.max(hw, hh) / Math.max(1, Math.min(hw, hh));
+      if (hAspect > 2.2) continue;
+
+      const hPerim = Math.max(1, bEdges * (Math.PI / 4));
+      const hCirc = Math.min(1, (4 * Math.PI * holeArea) / (hPerim * hPerim));
+      if (hCirc < 0.35) continue;
+
+      // Measure 1-px 8-connected outer boundary ring foreground occupancy (>= 72%)
+      const ringPixels: number[] = [];
+      let ringFgCount = 0;
+      let holeSumX = 0;
+      let holeSumY = 0;
+      for (let k = 0; k < hTail; k++) {
+        const cur = q[k]!;
+        const cx = cur % lw;
+        const cy = (cur - cx) / lw;
+        holeSumX += cx + 0.5;
+        holeSumY += cy + 0.5;
+
+        for (let oy = -1; oy <= 1; oy++) {
+          const ny = cy + oy;
+          if (ny < 0 || ny >= lh) continue;
+          const nRow = ny * lw;
+          for (let ox = -1; ox <= 1; ox++) {
+            const nx = cx + ox;
+            if (nx < 0 || nx >= lw) continue;
+            const nIdx = nRow + nx;
+            if (state[nIdx] === 3 || ringFlag[nIdx] !== 0) continue;
+            ringFlag[nIdx] = 1;
+            ringPixels.push(nIdx);
+            if (state[nIdx] === 1) ringFgCount++;
+          }
+        }
+      }
+      const ringOcc = ringPixels.length > 0 ? ringFgCount / ringPixels.length : 0;
+      // Reset ringFlag immediately
+      for (let k = 0; k < ringPixels.length; k++) {
+        ringFlag[ringPixels[k]!] = 0;
+      }
+      if (ringOcc < 0.72) continue;
+
+      const localCx = holeSumX / holeArea;
+      const localCy = holeSumY / holeArea;
+      const rHole = Math.sqrt(holeArea / Math.PI);
+
+      // Verify reasonable ring thickness around the hole via 8 radial probes
+      const thicknesses: number[] = [];
+      let rimHits = 0;
+      const maxProbeR = rHole * 1.9 + 3.0;
+      for (const [dx, dy] of dirs8) {
+        let entered = -1;
+        let exited = -1;
+        const maxSteps = Math.ceil((maxProbeR + Math.max(7, rHole * 2.2)) * 2);
+        for (let s = 1; s <= maxSteps; s++) {
+          const r = s * 0.5;
+          const px = Math.floor(localCx + r * dx);
+          const py = Math.floor(localCy + r * dy);
+          if (px < 0 || px >= lw || py < 0 || py >= lh) {
+            if (entered >= 0) exited = r;
+            break;
+          }
+          const isFg = state[py * lw + px] === 1;
+          if (entered < 0) {
+            if (isFg && r <= maxProbeR) entered = r;
+          } else if (!isFg) {
+            exited = r;
+            break;
+          }
+        }
+        if (entered >= 0) {
+          rimHits++;
+          if (exited > entered) {
+            thicknesses.push(exited - entered);
+          }
+        }
+      }
+      if (rimHits < 6) continue;
+      thicknesses.sort((a, b) => a - b);
+      const medThick = thicknesses.length > 0 ? thicknesses[thicknesses.length >> 1]! : 2.0;
+      if (medThick > Math.max(7, rHole * 2.4)) continue;
+
+      // Sub-pixel center refinement using hole pixels + anti-aliased inner-rim fringe (1 - w)
+      // (100% immune to any external connecting curve touching the outside of the ring!)
+      let refSumX = 0;
+      let refSumY = 0;
+      let refSumW = 0;
+      for (let k = 0; k < hTail; k++) {
+        const cur = q[k]!;
+        const cx = cur % lw;
+        const cy = (cur - cx) / lw;
+        const gx = minX + cx - 1;
+        const gy = minY + cy - 1;
+        refSumX += gx + 0.5;
+        refSumY += gy + 0.5;
+        refSumW += 1;
+      }
+      let rimDeSum = 0;
+      let rimW = 0;
+      for (let k = 0; k < ringPixels.length; k++) {
+        const cur = ringPixels[k]!;
+        if (state[cur] !== 1) continue;
+        const cx = cur % lw;
+        const cy = (cur - cx) / lw;
+        const gx = minX + cx - 1;
+        const gy = minY + cy - 1;
+        if (gx < 0 || gx >= width || gy < 0 || gy >= height) continue;
+        const gIdx = gy * width + gx;
+        const fw = field.weights[gIdx]!;
+        rimDeSum += field.distances[gIdx]! * fw;
+        rimW += fw;
+        const innerBgWeight = Math.max(0, 1 - fw);
+        if (innerBgWeight > 0.05) {
+          refSumX += (gx + 0.5) * innerBgWeight;
+          refSumY += (gy + 0.5) * innerBgWeight;
+          refSumW += innerBgWeight;
+        }
+      }
+
+      const estOuterR = rHole + medThick;
+      const estArea = Math.round(Math.PI * estOuterR * estOuterR);
+      if (estArea < Math.min(minArea, 6) || estArea > Math.max(maxArea * 1.5, 1600)) continue;
+
+      if (refSumW > 0) {
+        results.push({
+          px: refSumX / refSumW,
+          py: refSumY / refSumW,
+          origin: 'auto',
+          areaPx: estArea,
+          confidenceDeltaE: rimW > 0 ? rimDeSum / rimW : 0,
+        });
+      }
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Path C: Detect Filled Markers Sitting Directly on Connecting Curves (e.g. ● on a curve!)
+ * Uses an exact 2D Euclidean Distance Transform (EDT) on the component, computes the baseline
+ * connecting-line half-width `r_line` from 1D-ridge pixels, finds circular DT maxima bulges
+ * (`peakDT >= max(2.2, r_line * 1.55)`), rejects curve crossings & wide flat ribbons, and
+ * refines each marker center via weighted disk-interior mean-shift.
+ */
+function extractFilledMarkersOnCurves(
+  field: SegmentedField,
+  width: number,
+  height: number,
+  compPixels: number[],
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  minArea: number,
+  maxArea: number,
+): ExtractedCandidatePoint[] {
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  if (compPixels.length < 40 || bw < 7 || bh < 7) return [];
+
+  const lw = bw + 2;
+  const lh = bh + 2;
+  const localMask = new Uint8Array(lw * lh);
+  for (let i = 0; i < compPixels.length; i++) {
+    const p = compPixels[i]!;
+    const px = p % width;
+    const py = (p - px) / width;
+    localMask[(py - minY + 1) * lw + (px - minX + 1)] = 1;
+  }
+
+  const dt = computeExactEdt2d(localMask, lw, lh);
+
+  // Measure baseline connecting-line half-width `r_line` from 1D-ridge pixels
+  const ridgeDts: number[] = [];
+  let maxDt = 0;
+  for (let ly = 1; ly < lh - 1; ly++) {
+    const row = ly * lw;
+    for (let lx = 1; lx < lw - 1; lx++) {
+      const idx = row + lx;
+      const d = dt[idx]!;
+      if (d <= 0) continue;
+      if (d > maxDt) maxDt = d;
+      const isHorizMax = d >= dt[idx - 1]! && d >= dt[idx + 1]!;
+      const isVertMax = d >= dt[idx - lw]! && d >= dt[idx + lw]!;
+      if (isHorizMax || isVertMax) {
+        ridgeDts.push(d);
+      }
+    }
+  }
+
+  if (ridgeDts.length === 0 || maxDt < 2.2) return [];
+  ridgeDts.sort((a, b) => a - b);
+  const rLine = ridgeDts[Math.floor(ridgeDts.length * 0.35)]!;
+  const dtThresh = Math.max(2.2, rLine * 1.55);
+  if (maxDt < dtThresh) return [];
+
+  const maxAllowedR = Math.sqrt(Math.max(maxArea, 2500) / Math.PI) * 1.35;
+
+  // Collect local DT peak candidates above threshold (with 3x3 neighborhood sum tie-breaker)
+  interface DtCand {
+    lx: number;
+    ly: number;
+    d: number;
+    tieScore: number;
+  }
+  const cands: DtCand[] = [];
+  for (let ly = 1; ly < lh - 1; ly++) {
+    const row = ly * lw;
+    for (let lx = 1; lx < lw - 1; lx++) {
+      const idx = row + lx;
+      const d = dt[idx]!;
+      if (d < dtThresh || d > maxAllowedR) continue;
+
+      let isLocalMax = true;
+      let tieScore = 0;
+      for (let oy = -1; oy <= 1 && isLocalMax; oy++) {
+        const nRow = (ly + oy) * lw;
+        for (let ox = -1; ox <= 1; ox++) {
+          const nd = dt[nRow + lx + ox]!;
+          tieScore += nd;
+          if (nd > d + 1e-5) {
+            isLocalMax = false;
+            break;
+          }
+        }
+      }
+      if (isLocalMax) {
+        cands.push({ lx, ly, d, tieScore });
+      }
+    }
+  }
+
+  if (cands.length === 0) return [];
+  cands.sort((a, b) => (b.d !== a.d ? b.d - a.d : b.tieScore - a.tieScore));
+
+  interface AcceptedPeak {
+    lx: number;
+    ly: number;
+    d: number;
+    point: ExtractedCandidatePoint;
+  }
+  const accepted: AcceptedPeak[] = [];
+  const annulusAngles = 16;
+
+  for (const cand of cands) {
+    // NMS separation >= max(8, 1.8 * peakDT)
+    let tooClose = false;
+    for (const prev of accepted) {
+      const minSep = Math.max(8, 1.8 * Math.max(cand.d, prev.d));
+      if (Math.hypot(cand.lx - prev.lx, cand.ly - prev.ly) < minSep) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+
+    const peakDT = cand.d;
+    const estDiskArea = Math.PI * peakDT * peakDT;
+    if (estDiskArea < minArea * 0.65 || estDiskArea > maxArea * 1.4) continue;
+
+    // 1) Circular support inside disk of radius 0.85 * peakDT (>= 65% foreground)
+    const rIn = Math.max(1.5, 0.85 * peakDT);
+    const rInSq = rIn * rIn;
+    const rInCeil = Math.ceil(rIn);
+    let diskTotal = 0;
+    let diskFg = 0;
+    for (let oy = -rInCeil; oy <= rInCeil; oy++) {
+      const ny = cand.ly + oy;
+      if (ny < 0 || ny >= lh) continue;
+      for (let ox = -rInCeil; ox <= rInCeil; ox++) {
+        if (ox * ox + oy * oy > rInSq) continue;
+        const nx = cand.lx + ox;
+        if (nx < 0 || nx >= lw) continue;
+        diskTotal++;
+        if (localMask[ny * lw + nx]! !== 0) diskFg++;
+      }
+    }
+    if (diskTotal === 0 || diskFg / diskTotal < 0.65) continue;
+
+    // 2) Outer annulus check at R_out = peakDT + max(1.8, r_line * 0.9) rejects flat ribbons & broad T/X crossings
+    const rOut = peakDT + Math.max(1.8, rLine * 0.9);
+    let outerFgHits = 0;
+    for (let a = 0; a < annulusAngles; a++) {
+      const ang = (a / annulusAngles) * Math.PI * 2;
+      const ax = Math.round(cand.lx + rOut * Math.cos(ang));
+      const ay = Math.round(cand.ly + rOut * Math.sin(ang));
+      if (ax >= 0 && ax < lw && ay >= 0 && ay < lh && localMask[ay * lw + ax]! !== 0) {
+        outerFgHits++;
+      }
+    }
+    // A dot sitting on a curve has <= ~45% foreground around its outer annulus (at most 2 curve exits)
+    if (outerFgHits / annulusAngles > 0.52) continue;
+
+    // 3) Iterative disk-interior weighted centroid refinement (1-step mean-shift strictly inside dot)
+    let curCx = minX + cand.lx - 1 + 0.5;
+    let curCy = minY + cand.ly - 1 + 0.5;
+    let finalDe = 0;
+    const rCent = Math.max(2.0, peakDT * 0.95);
+    const rCentSq = rCent * rCent;
+
+    for (let step = 0; step < 2; step++) {
+      let sumX = 0;
+      let sumY = 0;
+      let sumW = 0;
+      let deSum = 0;
+      const gx0 = Math.max(0, Math.floor(curCx - rCent));
+      const gx1 = Math.min(width - 1, Math.ceil(curCx + rCent));
+      const gy0 = Math.max(0, Math.floor(curCy - rCent));
+      const gy1 = Math.min(height - 1, Math.ceil(curCy + rCent));
+
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const dy = gy + 0.5 - curCy;
+        const gRow = gy * width;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const dx = gx + 0.5 - curCx;
+          if (dx * dx + dy * dy > rCentSq) continue;
+          const gIdx = gRow + gx;
+          if (field.fgMask[gIdx]! === 0) continue;
+          const w = field.weights[gIdx]!;
+          sumX += (gx + 0.5) * w;
+          sumY += (gy + 0.5) * w;
+          sumW += w;
+          deSum += field.distances[gIdx]! * w;
+        }
+      }
+      if (sumW > 0) {
+        curCx = sumX / sumW;
+        curCy = sumY / sumW;
+        finalDe = deSum / sumW;
+      }
+    }
+
+    accepted.push({
+      lx: cand.lx,
+      ly: cand.ly,
+      d: peakDT,
+      point: {
+        px: curCx,
+        py: curCy,
+        origin: 'auto',
+        areaPx: Math.round(estDiskArea),
+        confidenceDeltaE: finalDe,
+      },
+    });
+  }
+
+  return accepted.map((a) => a.point);
+}
+
 function extractBlobMarkers(
   field: SegmentedField,
   width: number,
@@ -913,7 +1504,8 @@ function extractBlobMarkers(
   const compState = new Uint8Array(total);
   const dilatedFlag = new Uint8Array(total);
   const queue = new Int32Array(total);
-  const points: ExtractedCandidatePoint[] = [];
+  const candidates: Array<{ pt: ExtractedCandidatePoint; priority: number; nmsR: number }> = [];
+  const hollowExclusions: Array<{ px: number; py: number; r: number }> = [];
 
   const minArea = Math.max(1, params.minBlobAreaPx);
   const maxArea = Math.max(minArea, params.maxBlobAreaPx);
@@ -981,22 +1573,139 @@ function extractBlobMarkers(
       const area = compPixels.length;
       if (area < minArea || sumW <= 0) continue;
 
+      // Reject tiny thin inward axis tick stubs clipped by plotBoxPolygon / roiClipMask border
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      if (field.roiClipMask && area <= 28 && Math.min(bw, bh) <= 4) {
+        let touchesClipEdge = false;
+        for (let k = 0; k < area; k++) {
+          const p = compPixels[k]!;
+          const px = p % width;
+          const py = (p - px) / width;
+          if (
+            (px > 0 && field.roiClipMask[p - 1]! === 0) ||
+            (px + 1 < width && field.roiClipMask[p + 1]! === 0) ||
+            (py > 0 && field.roiClipMask[p - width]! === 0) ||
+            (py + 1 < height && field.roiClipMask[p + width]! === 0)
+          ) {
+            touchesClipEdge = true;
+            break;
+          }
+        }
+        if (touchesClipEdge) continue;
+      }
+
       // Crofton-adjusted perimeter (~pi/4 factor converts Manhattan grid edges to Euclidean perimeter)
       const perim = Math.max(1, boundaryEdges * (Math.PI / 4));
       const circularity = Math.min(1, (4 * Math.PI * area) / (perim * perim));
-      const bw = maxX - minX + 1;
-      const bh = maxY - minY + 1;
       const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
       const fillRatio = area / Math.max(1, bw * bh);
 
-      const passesDirect = area <= maxArea && circularity >= minCirc;
+      // Aspect <= 2.15 and fillRatio >= 0.34 reject inward axis tick marks (6x2 bars) and diagonal curve stubs
+      const passesDirect =
+        area <= maxArea &&
+        circularity >= minCirc &&
+        aspect <= 2.15 &&
+        fillRatio >= 0.34;
       const looksCleanIsolated =
         passesDirect &&
         circularity >= 0.58 &&
         aspect <= 1.45 &&
         fillRatio >= 0.48;
 
-      if (!looksCleanIsolated) {
+      // Path A: Clean isolated solid markers (exact <0.25 px centroid fast path)
+      if (looksCleanIsolated) {
+        const centroidX = sumX / sumW;
+        const centroidY = sumY / sumW;
+        let moment = 0;
+        for (const pIdx of compPixels) {
+          const px = (pIdx % width) + 0.5;
+          const py = ((pIdx - (pIdx % width)) / width) + 0.5;
+          moment += (px - centroidX) ** 2 + (py - centroidY) ** 2;
+        }
+        candidates.push({
+          pt: {
+            px: centroidX,
+            py: centroidY,
+            origin: 'auto',
+            areaPx: area,
+            moment,
+            confidenceDeltaE: deSum / sumW,
+          },
+          priority: 3,
+          nmsR: 6,
+        });
+        continue;
+      }
+
+      // Path B: Hollow / Open markers (○, □, △, ◇) — both isolated and connected by curves
+      let foundSpecialized = false;
+      const compHollowZones: Array<{ px: number; py: number; r: number }> = [];
+      if (bw >= 5 && bh >= 5 && fillRatio < 0.85) {
+        const hollows = extractHollowMarkersFromComponent(
+          field,
+          width,
+          height,
+          compPixels,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          minArea,
+          maxArea,
+        );
+        if (hollows.length > 0) {
+          foundSpecialized = true;
+          for (const h of hollows) {
+            const estR = Math.sqrt(Math.max(16, h.areaPx ?? 64) / Math.PI);
+            const exclR = Math.max(7, estR + 4.5);
+            compHollowZones.push({ px: h.px, py: h.py, r: exclR });
+            hollowExclusions.push({ px: h.px, py: h.py, r: exclR });
+            candidates.push({ pt: h, priority: 3, nmsR: Math.max(6, estR + 3) });
+          }
+        }
+      }
+
+      const isLargeOrElongated =
+        area >= 45 &&
+        (area > maxArea || aspect > 1.7 || fillRatio < 0.45 || Math.max(bw, bh) > 26);
+
+      // Path C: Exact 2D Euclidean Distance Transform for filled dots sitting on connecting curves
+      // (Automatically measures baseline line half-width r_line so 3-4px plain curves yield 0 false hits!)
+      let foundDtDots = false;
+      if (isLargeOrElongated) {
+        const dtDots = extractFilledMarkersOnCurves(
+          field,
+          width,
+          height,
+          compPixels,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          minArea,
+          maxArea,
+        );
+        for (const d of dtDots) {
+          // Never double-detect on the rim/curve-junction of an already-found hollow marker
+          const nearHollow = compHollowZones.some(
+            (hz) => Math.hypot(d.px - hz.px, d.py - hz.py) <= hz.r,
+          );
+          if (nearHollow) continue;
+          foundSpecialized = true;
+          foundDtDots = true;
+          candidates.push({ pt: d, priority: 2, nmsR: 6 });
+        }
+      }
+
+      // Path A2: Morphological core extraction for compact error-bar markers (when Path B & C did not fire
+      // and component is not a giant continuous curve where low-tier erosion could fire on curve bends)
+      const allowMorphCore =
+        compHollowZones.length === 0 &&
+        !foundDtDots &&
+        area <= Math.max(maxArea * 1.2, 1200) &&
+        Math.max(bw, bh) <= 160;
+      if (allowMorphCore) {
         const cores = extractMarkerCoresFromComponent(
           field,
           width,
@@ -1009,40 +1718,89 @@ function extractBlobMarkers(
           minCirc,
         );
         if (cores.length > 0) {
-          // If the component was already valid and core extraction barely trimmed anything,
-          // keep the full anti-aliased component footprint for peak sub-pixel accuracy.
-          if (!(passesDirect && cores.length === 1 && (cores[0]!.areaPx ?? 0) >= area * 0.9)) {
-            for (const c of cores) points.push(c);
-            continue;
+          if (passesDirect && cores.length === 1 && (cores[0]!.areaPx ?? 0) >= area * 0.9) {
+            const centroidX = sumX / sumW;
+            const centroidY = sumY / sumW;
+            let moment = 0;
+            for (const pIdx of compPixels) {
+              const px = (pIdx % width) + 0.5;
+              const py = ((pIdx - (pIdx % width)) / width) + 0.5;
+              moment += (px - centroidX) ** 2 + (py - centroidY) ** 2;
+            }
+            candidates.push({
+              pt: {
+                px: centroidX,
+                py: centroidY,
+                origin: 'auto',
+                areaPx: area,
+                moment,
+                confidenceDeltaE: deSum / sumW,
+              },
+              priority: 3,
+              nmsR: 6,
+            });
+            foundSpecialized = true;
+          } else {
+            foundSpecialized = true;
+            for (const c of cores) {
+              candidates.push({ pt: c, priority: 1, nmsR: 6 });
+            }
           }
-        } else if (!passesDirect) {
-          continue;
         }
       }
 
-      const centroidX = sumX / sumW;
-      const centroidY = sumY / sumW;
-
-      let moment = 0;
-      for (const pIdx of compPixels) {
-        const px = (pIdx % width) + 0.5;
-        const py = ((pIdx - (pIdx % width)) / width) + 0.5;
-        moment += (px - centroidX) ** 2 + (py - centroidY) ** 2;
+      // Fallback for compact direct blobs (e.g. non-circular diamonds/triangles without holes)
+      if (!foundSpecialized && passesDirect) {
+        const centroidX = sumX / sumW;
+        const centroidY = sumY / sumW;
+        let moment = 0;
+        for (const pIdx of compPixels) {
+          const px = (pIdx % width) + 0.5;
+          const py = ((pIdx - (pIdx % width)) / width) + 0.5;
+          moment += (px - centroidX) ** 2 + (py - centroidY) ** 2;
+        }
+        candidates.push({
+          pt: {
+            px: centroidX,
+            py: centroidY,
+            origin: 'auto',
+            areaPx: area,
+            moment,
+            confidenceDeltaE: deSum / sumW,
+          },
+          priority: 1,
+          nmsR: 6,
+        });
       }
-
-      points.push({
-        px: centroidX,
-        py: centroidY,
-        origin: 'auto',
-        areaPx: area,
-        moment,
-        confidenceDeltaE: deSum / sumW,
-      });
     }
   }
 
-  points.sort((a, b) => a.px - b.px);
-  return points;
+  // Deduplicate across Paths A / B / C with NMS radius >= 6 px (higher priority wins,
+  // and hollow-marker rim exclusions block stray rim fragments from lower-priority paths)
+  candidates.sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    return (a.pt.confidenceDeltaE ?? 0) - (b.pt.confidenceDeltaE ?? 0);
+  });
+  const deduped: Array<{ pt: ExtractedCandidatePoint; nmsR: number }> = [];
+  for (const cand of candidates) {
+    if (
+      cand.priority < 3 &&
+      hollowExclusions.some((hz) => Math.hypot(cand.pt.px - hz.px, cand.pt.py - hz.py) <= hz.r)
+    ) {
+      continue;
+    }
+    const duplicate = deduped.some((kept) => {
+      const r = Math.max(6, kept.nmsR, cand.nmsR);
+      return Math.hypot(kept.pt.px - cand.pt.px, kept.pt.py - cand.pt.py) < r;
+    });
+    if (!duplicate) {
+      deduped.push({ pt: cand.pt, nmsR: cand.nmsR });
+    }
+  }
+
+  const finalPts = deduped.map((d) => d.pt);
+  finalPts.sort((a, b) => a.px - b.px);
+  return finalPts;
 }
 
 /* ============================================================================

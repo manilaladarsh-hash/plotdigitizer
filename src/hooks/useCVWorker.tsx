@@ -8,7 +8,12 @@ import {
   type ReactNode,
 } from 'react';
 import { dataToPixel, getAxisBounds } from '../core/calibration/index.ts';
-import { deltaE76, rgbToLab } from '../core/cv/index.ts';
+import {
+  applyPolygonMask,
+  createMask,
+  deltaE76,
+  rgbToLab,
+} from '../core/cv/index.ts';
 import {
   getActiveAxis,
   getActiveDataset,
@@ -68,34 +73,147 @@ export interface CVActions {
 
 const CVContext = createContext<CVActions | null>(null);
 
+function hasUserMaskPixels(mask: Uint8Array | null | undefined): boolean {
+  if (!mask) return false;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i] !== 0) return true;
+  }
+  return false;
+}
+
+function insetQuadPolygon(poly: PixelPoint[], insetPx: number): PixelPoint[] {
+  if (poly.length !== 4 || insetPx <= 0) return poly;
+  let minEdge = Infinity;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < 4; i++) {
+    const p = poly[i]!;
+    const next = poly[(i + 1) % 4]!;
+    cx += p.px;
+    cy += p.py;
+    const len = Math.hypot(next.px - p.px, next.py - p.py);
+    if (len < minEdge) minEdge = len;
+  }
+  if (!Number.isFinite(minEdge) || minEdge <= 8) return poly;
+  cx /= 4;
+  cy /= 4;
+
+  const safeInset = Math.min(insetPx, (minEdge - 8) / 2);
+  if (safeInset <= 0) return poly;
+
+  return poly.map((p, i) => {
+    const prev = poly[(i + 3) % 4]!;
+    const next = poly[(i + 1) % 4]!;
+    const ux0 = next.px - p.px;
+    const uy0 = next.py - p.py;
+    const uLen = Math.hypot(ux0, uy0);
+    const vx0 = prev.px - p.px;
+    const vy0 = prev.py - p.py;
+    const vLen = Math.hypot(vx0, vy0);
+    if (uLen < 1e-6 || vLen < 1e-6) return p;
+
+    const ux = ux0 / uLen;
+    const uy = uy0 / uLen;
+    const vx = vx0 / vLen;
+    const vy = vy0 / vLen;
+    const sinTheta = Math.abs(ux * vy - uy * vx);
+    if (sinTheta < 0.25) {
+      const dx = cx - p.px;
+      const dy = cy - p.py;
+      const d = Math.hypot(dx, dy);
+      if (d < 1e-6) return p;
+      const step = Math.min(safeInset, d * 0.45);
+      return { px: p.px + (dx / d) * step, py: p.py + (dy / d) * step };
+    }
+
+    const scale = safeInset / sinTheta;
+    const shifted = {
+      px: p.px + (ux + vx) * scale,
+      py: p.py + (uy + vy) * scale,
+    };
+    const towardCenter =
+      (shifted.px - p.px) * (cx - p.px) + (shifted.py - p.py) * (cy - p.py);
+    if (towardCenter <= 0) return p;
+    return shifted;
+  });
+}
+
+function isDarkNeutralColorFilter(filter: ColorFilterConfig): boolean {
+  if (filter.mode !== 'foreground' || filter.swatches.length === 0) return false;
+  return filter.swatches.every((rgb) => {
+    const lab = rgbToLab(rgb);
+    const chroma = Math.hypot(lab.a, lab.b);
+    return lab.L < 40 && chroma < 16;
+  });
+}
+
 function computePlotBoxPolygon(
   axis: AxisSystem,
   allAxes: AxisSystem[],
+  detectedPlotBoxOffer?: DetectedPlotBoxOffer | null,
+  marginPx = 4,
 ): PixelPoint[] | undefined {
-  if (!axis.quality.isValid || axis.plotType === 'bar') return undefined;
-  const bounds = getAxisBounds(axis, allAxes);
-  if (!bounds) return undefined;
-  const c1 = dataToPixel(axis, bounds.xMin, bounds.yMin, undefined, allAxes);
-  const c2 = dataToPixel(axis, bounds.xMax, bounds.yMin, undefined, allAxes);
-  const c3 = dataToPixel(axis, bounds.xMax, bounds.yMax, undefined, allAxes);
-  const c4 = dataToPixel(axis, bounds.xMin, bounds.yMax, undefined, allAxes);
-  if (!c1 || !c2 || !c3 || !c4) return undefined;
-  const poly = [c1, c2, c3, c4];
-  const xs = poly.map((p) => p.px);
-  const ys = poly.map((p) => p.py);
-  const width = Math.max(...xs) - Math.min(...xs);
-  const height = Math.max(...ys) - Math.min(...ys);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 8 || height < 8) {
+  if (axis.plotType === 'bar') return undefined;
+
+  if (axis.quality.isValid) {
+    const bounds = getAxisBounds(axis, allAxes);
+    if (!bounds) return undefined;
+    const c1 = dataToPixel(axis, bounds.xMin, bounds.yMin, undefined, allAxes);
+    const c2 = dataToPixel(axis, bounds.xMax, bounds.yMin, undefined, allAxes);
+    const c3 = dataToPixel(axis, bounds.xMax, bounds.yMax, undefined, allAxes);
+    const c4 = dataToPixel(axis, bounds.xMin, bounds.yMax, undefined, allAxes);
+    if (!c1 || !c2 || !c3 || !c4) return undefined;
+    const poly = [c1, c2, c3, c4];
+    const xs = poly.map((p) => p.px);
+    const ys = poly.map((p) => p.py);
+    const width = Math.max(...xs) - Math.min(...xs);
+    const height = Math.max(...ys) - Math.min(...ys);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 8 || height < 8) {
+      return undefined;
+    }
+    return poly;
+  }
+
+  if (!detectedPlotBoxOffer) return undefined;
+  const { x1, x2, y1, y2 } = detectedPlotBoxOffer;
+  const rawLeft = Math.min(x1.px, x2.px);
+  const rawRight = Math.max(x1.px, x2.px);
+  const rawTop = Math.min(y2.py, y1.py);
+  const rawBottom = Math.max(y2.py, y1.py);
+  const rawWidth = rawRight - rawLeft;
+  const rawHeight = rawBottom - rawTop;
+  if (
+    !Number.isFinite(rawWidth) ||
+    !Number.isFinite(rawHeight) ||
+    rawWidth < 8 ||
+    rawHeight < 8
+  ) {
     return undefined;
   }
-  return poly;
+
+  const inset = Math.max(
+    0,
+    Math.min(marginPx, (rawWidth - 8) / 2, (rawHeight - 8) / 2),
+  );
+  const left = rawLeft + inset;
+  const right = rawRight - inset;
+  const top = rawTop + inset;
+  const bottom = rawBottom - inset;
+  return [
+    { px: left, py: bottom },
+    { px: right, py: bottom },
+    { px: right, py: top },
+    { px: left, py: top },
+  ];
 }
 
 function computePlotBoxRect(
   axis: AxisSystem,
   allAxes: AxisSystem[],
+  detectedPlotBoxOffer?: DetectedPlotBoxOffer | null,
+  marginPx = 4,
 ): RectPx | undefined {
-  const poly = computePlotBoxPolygon(axis, allAxes);
+  const poly = computePlotBoxPolygon(axis, allAxes, detectedPlotBoxOffer, marginPx);
   if (!poly || poly.length < 4) return undefined;
   const xs = poly.map((p) => p.px);
   const ys = poly.map((p) => p.py);
@@ -107,10 +225,91 @@ function computePlotBoxRect(
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
+function buildInteriorPlotBoxMask(
+  width: number,
+  height: number,
+  axis: AxisSystem,
+  allAxes: AxisSystem[],
+  detectedPlotBoxOffer: DetectedPlotBoxOffer | null,
+  insetPx = 6,
+): Uint8Array | null {
+  let interiorPoly: PixelPoint[] | undefined;
+  if (axis.quality.isValid) {
+    const calPoly = computePlotBoxPolygon(axis, allAxes, null, 0);
+    if (calPoly) {
+      interiorPoly = insetQuadPolygon(calPoly, insetPx);
+    }
+  } else if (detectedPlotBoxOffer) {
+    interiorPoly = computePlotBoxPolygon(axis, allAxes, detectedPlotBoxOffer, insetPx);
+  }
+  if (!interiorPoly || interiorPoly.length < 3) return null;
+
+  const mask = createMask(width, height);
+  applyPolygonMask(mask, width, height, interiorPoly, false);
+  return hasUserMaskPixels(mask) ? mask : null;
+}
+
+function resolvePlotBoxExtraction(
+  params: ExtractionParams,
+  axis: AxisSystem,
+  allAxes: AxisSystem[],
+  detectedPlotBoxOffer: DetectedPlotBoxOffer | null,
+  forceClip = false,
+): { params: ExtractionParams; plotBoxPolygon: PixelPoint[] | undefined } {
+  const shouldClip = forceClip || params.clipToPlotBox;
+  if (!shouldClip || axis.plotType === 'bar' || params.algorithm === 'bar-smart') {
+    return { params, plotBoxPolygon: undefined };
+  }
+
+  const darkNeutral = isDarkNeutralColorFilter(params.colorFilter);
+  const usingOffer = !axis.quality.isValid && Boolean(detectedPlotBoxOffer);
+  const basePoly = computePlotBoxPolygon(axis, allAxes, detectedPlotBoxOffer, 4);
+  if (!basePoly) {
+    return { params, plotBoxPolygon: undefined };
+  }
+
+  if (usingOffer) {
+    // basePoly is already inset 4px from the detected panel spines;
+    // keep plotBoxMarginPx <= 0 so extractors never expand across a shared panel spine.
+    return {
+      params: {
+        ...params,
+        clipToPlotBox: true,
+        plotBoxMarginPx: darkNeutral ? -2 : 0,
+      },
+      plotBoxPolygon: basePoly,
+    };
+  }
+
+  if (darkNeutral) {
+    // On a calibrated plot with dark/black ink, inset uniformly inside the 4 black spines
+    // so axis frames and tick marks never pollute interior data curves or dots.
+    return {
+      params: {
+        ...params,
+        clipToPlotBox: true,
+        plotBoxMarginPx: 0,
+      },
+      plotBoxPolygon: insetQuadPolygon(basePoly, 5),
+    };
+  }
+
+  return {
+    params: forceClip ? { ...params, clipToPlotBox: true } : params,
+    plotBoxPolygon: basePoly,
+  };
+}
+
+interface SelectedMultiTraceSwatch {
+  sw: PaletteSwatch;
+  isDarkNeutral: boolean;
+}
+
 function selectCurveSwatchesForMultiTrace(
   palette: PaletteSwatch[],
   backgroundRgb: RgbColor | null,
-): PaletteSwatch[] {
+  includeInteriorDarkInk = false,
+): SelectedMultiTraceSwatch[] {
   const bgLab = backgroundRgb ? rgbToLab(backgroundRgb) : null;
 
   const analyzed = palette.map((sw) => {
@@ -118,7 +317,9 @@ function selectCurveSwatchesForMultiTrace(
     const chroma = Math.hypot(lab.a, lab.b);
     const hueDeg = ((Math.atan2(lab.b, lab.a) * 180) / Math.PI + 360) % 360;
     const distBg = bgLab ? deltaE76(lab, bgLab) : 999;
-    return { sw, lab, chroma, hueDeg, distBg };
+    const isDarkNeutral =
+      sw.role !== 'background' && lab.L < 42 && chroma < 18 && distBg >= 28;
+    return { sw, lab, chroma, hueDeg, distBg, isDarkNeutral };
   });
 
   // Prefer genuine chromatic curves (skip near-white background L* > 90 and near-black/dark-slate axis/whisker ink)
@@ -166,7 +367,28 @@ function selectCurveSwatchesForMultiTrace(
     }
   }
 
-  return kept.map((item) => item.sw);
+  // When palette is scoped to an interior plot box (excluding outer spines),
+  // include at most one genuine interior dark/black curve or dot series alongside chromatic series.
+  if (includeInteriorDarkInk && chromatic.length > 0 && kept.length < 5) {
+    const maxChromaticPixels = Math.max(...chromatic.map((c) => c.sw.pixelCount), 0);
+    const minDarkPixels = Math.max(80, Math.round(maxChromaticPixels * 0.12));
+    const darkCandidate = analyzed
+      .filter(
+        (item) =>
+          item.isDarkNeutral &&
+          item.sw.pixelCount >= minDarkPixels &&
+          !kept.some((prev) => deltaE76(item.lab, prev.lab) < 22),
+      )
+      .sort((a, b) => b.sw.pixelCount - a.sw.pixelCount)[0];
+    if (darkCandidate) {
+      kept.push(darkCandidate);
+    }
+  }
+
+  return kept.map((item) => ({
+    sw: item.sw,
+    isDarkNeutral: item.isDarkNeutral,
+  }));
 }
 
 function sampleLocalChromaticInkForSnap(
@@ -317,14 +539,32 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
   const guidedSeqRef = useRef(0);
   const syncedImageVersionRef = useRef(-1);
   const syncPromiseRef = useRef<{ version: number; promise: Promise<void> } | null>(null);
+  const lastPaletteScopeKeyRef = useRef<string>('');
 
   const imageVersion = useStudioStore((s) => s.imageVersion);
   const maskVersion = useStudioStore((s) => s.maskVersion);
   const livePreviewEnabled = useStudioStore((s) => s.livePreviewEnabled);
   const activeInspectorTab = useStudioStore((s) => s.activeInspectorTab);
   const extractionParams = useStudioStore((s) => s.project.extractionParams);
+  const axisSystems = useStudioStore((s) => s.project.axisSystems);
   const activeAxisSystemId = useStudioStore((s) => s.project.activeAxisSystemId);
+  const detectedPlotBoxOffer = useStudioStore((s) => s.detectedPlotBoxOffer);
   const guidedWaypoints = useStudioStore((s) => s.guidedWaypoints);
+
+  const activePanelBoxKey = useMemo(() => {
+    const axis =
+      axisSystems.find((a) => a.id === activeAxisSystemId) ?? axisSystems[0];
+    if (axis?.quality.isValid) {
+      const rect = computePlotBoxRect(axis, axisSystems, null, 0);
+      if (rect) {
+        return `cal:${axis.id}:${Math.round(rect.x / 4)},${Math.round(rect.y / 4)},${Math.round(rect.width / 4)},${Math.round(rect.height / 4)}`;
+      }
+    }
+    if (detectedPlotBoxOffer) {
+      return `offer:${detectedPlotBoxOffer.selectedPanelIndex ?? 0}:${Math.round(detectedPlotBoxOffer.x1.px)},${Math.round(detectedPlotBoxOffer.x2.px)},${Math.round(detectedPlotBoxOffer.y1.py)},${Math.round(detectedPlotBoxOffer.y2.py)}`;
+    }
+    return 'full';
+  }, [axisSystems, activeAxisSystemId, detectedPlotBoxOffer]);
 
   const getClient = useCallback((): CVWorkerClientContract => {
     if (!clientRef.current) {
@@ -363,6 +603,53 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     [getClient],
   );
 
+  const extractPaletteScoped = useCallback(
+    async (
+      client: CVWorkerClientContract,
+    ): Promise<{ swatches: PaletteSwatch[]; backgroundRgb: RgbColor }> => {
+      const state = useStudioStore.getState();
+      const imgData = state.processedImageData;
+      if (!imgData) {
+        return { swatches: [], backgroundRgb: { r: 255, g: 255, b: 255 } };
+      }
+
+      if (hasUserMaskPixels(state.maskBuffer)) {
+        return client.extractPalette(8, true);
+      }
+
+      const axis = getActiveAxis(state);
+      const interiorMask = buildInteriorPlotBoxMask(
+        imgData.width,
+        imgData.height,
+        axis,
+        state.project.axisSystems,
+        state.detectedPlotBoxOffer,
+        6,
+      );
+
+      if (!interiorMask) {
+        return client.extractPalette(8, false);
+      }
+
+      // Queue mask -> palette -> restore back-to-back synchronously so no concurrent
+      // worker job (like a live preview) ever observes the temporary interior mask.
+      const maskReq = client.updateMask(interiorMask);
+      const palReq = client.extractPalette(8, true);
+      const clearReq = client.clearMask();
+      const [maskRes, palRes] = await Promise.allSettled([maskReq, palReq, clearReq]);
+
+      const latestMask = useStudioStore.getState().maskBuffer;
+      if (hasUserMaskPixels(latestMask)) {
+        await client.updateMask(latestMask!);
+      }
+
+      if (maskRes.status === 'rejected') throw maskRes.reason;
+      if (palRes.status === 'rejected') throw palRes.reason;
+      return palRes.value;
+    },
+    [],
+  );
+
   // Sync image pixels to worker whenever processedImageData changes, and auto-detect palette
   useEffect(() => {
     const state = useStudioStore.getState();
@@ -376,12 +663,28 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       try {
         await syncImageIfNeeded(imgData, imageVersion);
         if (cancelled) return;
-        if (state.maskBuffer) {
-          await client.updateMask(state.maskBuffer);
+        if (hasUserMaskPixels(state.maskBuffer)) {
+          await client.updateMask(state.maskBuffer!);
+        } else {
+          await client.clearMask();
         }
-        const pal = await client.extractPalette(8, false);
+        const pal = await extractPaletteScoped(client);
         if (cancelled) return;
-        useStudioStore.getState().setPaletteResult(pal.swatches, pal.backgroundRgb);
+        const latest = useStudioStore.getState();
+        if (latest.imageVersion !== imageVersion) return;
+        const latestAxis = getActiveAxis(latest);
+        const scopeKey = latestAxis.quality.isValid
+          ? (() => {
+              const r = computePlotBoxRect(latestAxis, latest.project.axisSystems, null, 0);
+              return r
+                ? `${imageVersion}:cal:${latestAxis.id}:${Math.round(r.x / 4)},${Math.round(r.y / 4)},${Math.round(r.width / 4)},${Math.round(r.height / 4)}`
+                : `${imageVersion}:full`;
+            })()
+          : latest.detectedPlotBoxOffer
+            ? `${imageVersion}:offer:${latest.detectedPlotBoxOffer.selectedPanelIndex ?? 0}:${Math.round(latest.detectedPlotBoxOffer.x1.px)},${Math.round(latest.detectedPlotBoxOffer.x2.px)},${Math.round(latest.detectedPlotBoxOffer.y1.py)},${Math.round(latest.detectedPlotBoxOffer.y2.py)}`
+            : `${imageVersion}:full`;
+        lastPaletteScopeKeyRef.current = scopeKey;
+        latest.setPaletteResult(pal.swatches, pal.backgroundRgb);
       } catch (err) {
         if (!cancelled) {
           useStudioStore
@@ -397,15 +700,52 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [imageVersion, getClient, syncImageIfNeeded]);
+  }, [imageVersion, getClient, syncImageIfNeeded, extractPaletteScoped]);
+
+  // Re-scope palette strictly to the active panel interior whenever panel detection,
+  // panel switching (Panel 1 <-> Panel 2), or axis calibration completes
+  useEffect(() => {
+    if (activePanelBoxKey === 'full') return;
+    const scopeKey = `${imageVersion}:${activePanelBoxKey}`;
+    if (lastPaletteScopeKeyRef.current === scopeKey) return;
+
+    const state = useStudioStore.getState();
+    const imgData = state.processedImageData;
+    if (!imgData) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const latest = useStudioStore.getState();
+          if (!latest.processedImageData || latest.imageVersion !== imageVersion) return;
+          const client = getClient();
+          await syncImageIfNeeded(latest.processedImageData, imageVersion);
+          if (cancelled) return;
+          const pal = await extractPaletteScoped(client);
+          if (cancelled) return;
+          if (useStudioStore.getState().imageVersion !== imageVersion) return;
+          lastPaletteScopeKeyRef.current = scopeKey;
+          useStudioStore.getState().setPaletteResult(pal.swatches, pal.backgroundRgb);
+        } catch {
+          // Ignore transient superseded palette refreshes
+        }
+      })();
+    }, 50);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [imageVersion, activePanelBoxKey, getClient, syncImageIfNeeded, extractPaletteScoped]);
 
   // Sync mask buffer whenever maskVersion changes
   useEffect(() => {
     const state = useStudioStore.getState();
     if (!state.processedImageData) return;
     const client = getClient();
-    if (state.maskBuffer) {
-      void client.updateMask(state.maskBuffer);
+    if (hasUserMaskPixels(state.maskBuffer)) {
+      void client.updateMask(state.maskBuffer!);
     } else {
       void client.clearMask();
     }
@@ -428,20 +768,22 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         const latest = useStudioStore.getState();
         if (!latest.processedImageData) return;
         const axis = getActiveAxis(latest);
-        const plotBoxPolygon = latest.project.extractionParams.clipToPlotBox
-          ? computePlotBoxPolygon(axis, latest.project.axisSystems)
-          : undefined;
+        const { params: effectiveParams, plotBoxPolygon } = resolvePlotBoxExtraction(
+          latest.project.extractionParams,
+          axis,
+          latest.project.axisSystems,
+          latest.detectedPlotBoxOffer,
+        );
         try {
           const client = getClient();
           if (syncedImageVersionRef.current !== latest.imageVersion) {
             await client.setImage(latest.processedImageData);
             syncedImageVersionRef.current = latest.imageVersion;
           }
-          const res = await client.runExtraction(
-            latest.project.extractionParams,
-            axis,
-            { plotBoxPolygon, isPreview: true },
-          );
+          const res = await client.runExtraction(effectiveParams, axis, {
+            plotBoxPolygon,
+            isPreview: true,
+          });
           if (previewSeqRef.current !== seq) return;
           useStudioStore.getState().setPreviewResult(res);
         } catch {
@@ -456,6 +798,7 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     activeInspectorTab,
     previewParamsKey,
     activeAxisSystemId,
+    activePanelBoxKey,
     imageVersion,
     maskVersion,
     getClient,
@@ -510,6 +853,27 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       if (!(await ensureImageSynced())) return;
       const client = getClient();
       let state = useStudioStore.getState();
+      let axis = getActiveAxis(state);
+      const initialOffer = state.detectedPlotBoxOffer;
+
+      // Auto-apply confident OCR calibration before multi-series extraction so coordinates are calibrated
+      if (
+        !axis.quality.isValid &&
+        initialOffer?.hasConfidentOcr &&
+        initialOffer.ocrResult
+      ) {
+        state.applyOcrCalibration(initialOffer.ocrResult, {
+          openPopoverIfIncomplete: false,
+        });
+        state = useStudioStore.getState();
+        axis = getActiveAxis(state);
+      }
+
+      const activeOffer = !axis.quality.isValid ? state.detectedPlotBoxOffer : null;
+      const uncalibratedPanelNum = activeOffer
+        ? (activeOffer.selectedPanelIndex ?? 0) + 1
+        : null;
+
       const baseParams = state.project.extractionParams;
       const safeAlgorithm =
         baseParams.algorithm === 'template-matcher' && !baseParams.templateBox
@@ -529,16 +893,18 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       );
       try {
         if (state.autoPalette.length === 0) {
-          const pal = await client.extractPalette(8, false);
+          const pal = await extractPaletteScoped(client);
           useStudioStore.getState().setPaletteResult(pal.swatches, pal.backgroundRgb);
           state = useStudioStore.getState();
         }
 
-        const swatches = selectCurveSwatchesForMultiTrace(
+        const hasScopedPanelBox = Boolean(axis.quality.isValid || activeOffer);
+        const selectedSwatches = selectCurveSwatchesForMultiTrace(
           state.autoPalette,
           state.detectedBackgroundRgb,
+          hasScopedPanelBox,
         );
-        if (swatches.length === 0) {
+        if (selectedSwatches.length === 0) {
           useStudioStore
             .getState()
             .showToast(
@@ -548,10 +914,17 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        const axis = getActiveAxis(state);
-        const plotBoxPolygon = isBars
-          ? undefined
-          : computePlotBoxPolygon(axis, state.project.axisSystems);
+        const plotBoxRect = computePlotBoxRect(
+          axis,
+          state.project.axisSystems,
+          activeOffer,
+          4,
+        );
+        const imgW = state.processedImageData?.width ?? 1;
+        const imgH = state.processedImageData?.height ?? 1;
+        const boxW = plotBoxRect?.width ?? imgW;
+        const boxH = plotBoxRect?.height ?? imgH;
+        const chromaticCount = selectedSwatches.filter((s) => !s.isDarkNeutral).length;
 
         const entries: Array<{
           name: string;
@@ -559,16 +932,19 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
           points: ExtractedCandidatePoint[];
         }> = [];
 
-        for (let i = 0; i < swatches.length; i++) {
-          const sw = swatches[i]!;
+        for (let i = 0; i < selectedSwatches.length; i++) {
+          const item = selectedSwatches[i]!;
+          const sw = item.sw;
           useStudioStore
             .getState()
-            .setCvBusy(true, `Extracting ${modeNoun} ${i + 1} of ${swatches.length}...`);
+            .setCvBusy(
+              true,
+              `Extracting ${modeNoun} ${i + 1} of ${selectedSwatches.length}...`,
+            );
 
-          const swatchParams: ExtractionParams = {
+          const rawSwatchParams: ExtractionParams = {
             ...baseParams,
             algorithm: safeAlgorithm,
-            clipToPlotBox: plotBoxPolygon ? true : baseParams.clipToPlotBox,
             colorFilter: {
               ...baseParams.colorFilter,
               mode: 'foreground',
@@ -577,11 +953,50 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
             },
           };
 
+          const { params: swatchParams, plotBoxPolygon } = isBars
+            ? { params: rawSwatchParams, plotBoxPolygon: undefined }
+            : resolvePlotBoxExtraction(
+                rawSwatchParams,
+                axis,
+                state.project.axisSystems,
+                activeOffer,
+                true,
+              );
+
           const res = await client.runExtraction(swatchParams, axis, {
             plotBoxPolygon,
             isPreview: false,
           });
-          if (res.points.length >= 2 || (swatches.length === 1 && res.points.length > 0)) {
+
+          // Guard secondary interior dark-ink candidates against tiny corner legend text
+          if (item.isDarkNeutral && chromaticCount > 0 && res.points.length > 0) {
+            let minX = Infinity;
+            let maxX = -Infinity;
+            let minY = Infinity;
+            let maxY = -Infinity;
+            for (const p of res.points) {
+              if (p.px < minX) minX = p.px;
+              if (p.px > maxX) maxX = p.px;
+              if (p.py < minY) minY = p.py;
+              if (p.py > maxY) maxY = p.py;
+            }
+            const xSpan = maxX - minX;
+            const ySpan = maxY - minY;
+            if (isMarkers) {
+              if (res.points.length < 3 || (xSpan < boxW * 0.16 && ySpan < boxH * 0.16)) {
+                continue;
+              }
+            } else if (!isBars) {
+              if (res.points.length < 6 || (xSpan < boxW * 0.24 && ySpan < boxH * 0.28)) {
+                continue;
+              }
+            }
+          }
+
+          if (
+            res.points.length >= 2 ||
+            (selectedSwatches.length === 1 && res.points.length > 0)
+          ) {
             entries.push({
               name: `Series ${entries.length + 1}`,
               colorHex: sw.hex,
@@ -605,6 +1020,10 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         );
         useStudioStore.getState().commitMultiSeriesExtraction(entries);
 
+        const totalPoints = entries.reduce((sum, e) => sum + e.points.length, 0);
+        const ptNoun = totalPoints === 1 ? 'point' : 'points';
+        let errorBarsApplied = false;
+
         if (isMarkers && baseParams.detectErrorBars) {
           const after = useStudioStore.getState();
           const createdPoints = after.project.datasets
@@ -626,17 +1045,39 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
                 it.xRightPx !== undefined,
             );
             if (detected.length > 0) {
+              errorBarsApplied = true;
               useStudioStore
                 .getState()
                 .applyErrorBarDetections(detected, { recordHistory: false, silent: true });
-              useStudioStore
-                .getState()
-                .showToast(
-                  `Extracted ${entries.length} ${entries.length === 1 ? 'series' : 'series'} (${createdPoints.length} points) with error bars.`,
-                  'verified',
-                );
             }
           }
+        }
+
+        if (uncalibratedPanelNum !== null) {
+          useStudioStore
+            .getState()
+            .showToast(
+              errorBarsApplied
+                ? `Saved ${totalPoints} ${ptNoun} with error bars from Panel ${uncalibratedPanelNum}. Click Apply 4 pins to calibrate coordinates.`
+                : `Saved ${totalPoints} ${ptNoun} from Panel ${uncalibratedPanelNum}. Click Apply 4 pins to calibrate coordinates.`,
+              'verified',
+            );
+        } else if (isMarkers) {
+          useStudioStore
+            .getState()
+            .showToast(
+              errorBarsApplied
+                ? `Extracted ${entries.length} series (${totalPoints} ${ptNoun}) with error bars.`
+                : `Detected ${entries.length} dot series (${totalPoints} ${ptNoun}).`,
+              'verified',
+            );
+        } else if (isBars) {
+          useStudioStore
+            .getState()
+            .showToast(
+              `Measured ${entries.length} bar series (${totalPoints} ${ptNoun}).`,
+              'verified',
+            );
         }
       } catch (err) {
         useStudioStore
@@ -655,16 +1096,18 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         if (!(await ensureImageSynced())) return;
         const state = useStudioStore.getState();
         const axis = getActiveAxis(state);
-        const plotBoxPolygon = state.project.extractionParams.clipToPlotBox
-          ? computePlotBoxPolygon(axis, state.project.axisSystems)
-          : undefined;
+        const { params: effectiveParams, plotBoxPolygon } = resolvePlotBoxExtraction(
+          state.project.extractionParams,
+          axis,
+          state.project.axisSystems,
+          state.detectedPlotBoxOffer,
+        );
         state.setCvBusy(true, 'Running extraction...');
         try {
-          const res = await getClient().runExtraction(
-            state.project.extractionParams,
-            axis,
-            { plotBoxPolygon, isPreview: !commitImmediately },
-          );
+          const res = await getClient().runExtraction(effectiveParams, axis, {
+            plotBoxPolygon,
+            isPreview: !commitImmediately,
+          });
           useStudioStore.getState().setPreviewResult(res);
           if (commitImmediately) {
             useStudioStore.getState().commitPreviewPoints(false);
@@ -1000,22 +1443,22 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        if (state.autoPalette.length === 0) {
-          state.setCvBusy(true, 'Detecting series colors...');
-          try {
-            const pal = await client.extractPalette(8, false);
-            useStudioStore.getState().setPaletteResult(pal.swatches, pal.backgroundRgb);
-            state = useStudioStore.getState();
-          } catch {
-            // Proceed gracefully even if palette extraction fails
-          } finally {
-            useStudioStore.getState().setCvBusy(false, null);
-          }
+        // Refresh palette strictly inside the newly calibrated panel interior
+        state.setCvBusy(true, 'Detecting series colors...');
+        try {
+          const pal = await extractPaletteScoped(client);
+          useStudioStore.getState().setPaletteResult(pal.swatches, pal.backgroundRgb);
+          state = useStudioStore.getState();
+        } catch {
+          // Proceed gracefully even if palette extraction fails
+        } finally {
+          useStudioStore.getState().setCvBusy(false, null);
         }
 
         const swatches = selectCurveSwatchesForMultiTrace(
           state.autoPalette,
           state.detectedBackgroundRgb,
+          true,
         );
 
         if (swatches.length === 0) {
@@ -1032,7 +1475,11 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         const imgData = state.processedImageData;
         if (imgData) {
           const plotBoxRect = computePlotBoxRect(axis, state.project.axisSystems);
-          const samplePts = findInteriorSwatchSamplePoints(imgData, swatches[0]!, plotBoxRect);
+          const samplePts = findInteriorSwatchSamplePoints(
+            imgData,
+            swatches[0]!.sw,
+            plotBoxRect,
+          );
           for (const samplePt of samplePts) {
             try {
               const classification = await client.classifyInkAtPoint(samplePt);
@@ -1064,7 +1511,11 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         if (!(await ensureImageSynced())) return;
         const state = useStudioStore.getState();
         const axis = getActiveAxis(state);
-        const plotBox = computePlotBoxRect(axis, state.project.axisSystems);
+        const plotBox = computePlotBoxRect(
+          axis,
+          state.project.axisSystems,
+          state.detectedPlotBoxOffer,
+        );
         state.setCvBusy(true, 'Removing periodic grid lines...');
         try {
           const result = await getClient().removeGrid(5, plotBox);
@@ -1115,7 +1566,11 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         const state = useStudioStore.getState();
         const ds = getActiveDataset(state);
         const axis = getActiveAxis(state);
-        const plotBox = computePlotBoxRect(axis, state.project.axisSystems);
+        const plotBox = computePlotBoxRect(
+          axis,
+          state.project.axisSystems,
+          state.detectedPlotBoxOffer,
+        );
         state.setCvBusy(true, 'Running Ink Check audit...');
         try {
           const report = await getClient().runInkCheck(
@@ -1308,14 +1763,14 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       runExtractPalette: async () => {
         if (!(await ensureImageSynced())) return;
         try {
-          const pal = await getClient().extractPalette(8, false);
+          const pal = await extractPaletteScoped(getClient());
           useStudioStore.getState().setPaletteResult(pal.swatches, pal.backgroundRgb);
         } catch {
           // Ignore
         }
       },
     };
-  }, [getClient, syncImageIfNeeded]);
+  }, [getClient, syncImageIfNeeded, extractPaletteScoped]);
 
   return <CVContext.Provider value={actions}>{children}</CVContext.Provider>;
 }

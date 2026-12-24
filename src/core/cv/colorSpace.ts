@@ -526,8 +526,25 @@ export function extractPaletteSync(
 
   const stride = Math.max(1, Math.floor(Math.sqrt(total / 40000)));
   let sampledPixels = 0;
+
+  // Track interior dark-neutral data ink (L* < 42, chroma < 14) so black curves & dots
+  // inside the plot area are surfaced as a selectable swatch without grabbing outer spines.
+  const insetX0 = Math.floor(width * 0.1);
+  const insetX1 = Math.ceil(width * 0.9);
+  const insetY0 = Math.floor(height * 0.1);
+  const insetY1 = Math.ceil(height * 0.9);
+  let interiorTotal = 0;
+  let darkInkCount = 0;
+  let darkSumR = 0;
+  let darkSumG = 0;
+  let darkSumB = 0;
+  let darkSumL = 0;
+  let darkSumA = 0;
+  let darkSumLabB = 0;
+
   for (let y = 0; y < height; y += stride) {
     const rowOff = y * width;
+    const inInsetY = y >= insetY0 && y <= insetY1;
     for (let x = 0; x < width; x += stride) {
       const idx = rowOff + x;
       if (useMask && mask![idx]! === 0) continue;
@@ -548,6 +565,24 @@ export function extractPaletteSync(
       sumG[bin] = sumG[bin]! + g;
       sumB[bin] = sumB[bin]! + b;
       sampledPixels++;
+
+      if (useMask || (inInsetY && x >= insetX0 && x <= insetX1)) {
+        interiorTotal++;
+        if (bgLab.L >= 55 && r < 135 && g < 135 && b < 135) {
+          const [pL, pA, pB] = rgbBytesToLabTuple(r, g, b);
+          const pChroma = Math.hypot(pA, pB);
+          const pDistBg = Math.hypot(pL - bgLab.L, pA - bgLab.a, pB - bgLab.b);
+          if (pL < 42 && pChroma < 14 && pDistBg >= 22) {
+            darkInkCount++;
+            darkSumR += r;
+            darkSumG += g;
+            darkSumB += b;
+            darkSumL += pL;
+            darkSumA += pA;
+            darkSumLabB += pB;
+          }
+        }
+      }
     }
   }
 
@@ -819,8 +854,64 @@ export function extractPaletteSync(
     (s, i) => i < 2 || s.role === 'background' || s.pixelCount >= minCount,
   );
 
+  // Surface ONE clean dark-ink interior swatch when meaningful black/charcoal data curves
+  // or scatter dots exist inside the masked/inset plot interior (0.08% <= frac < 35%).
+  const darkFrac = interiorTotal > 0 ? darkInkCount / interiorTotal : 0;
+  const maxOut = Math.max(1, maxColors);
+  if (bgLab.L >= 55 && darkInkCount >= 4 && darkFrac >= 0.0008 && darkFrac < 0.35) {
+    const darkRgb: RgbColor = {
+      r: Math.round(darkSumR / darkInkCount),
+      g: Math.round(darkSumG / darkInkCount),
+      b: Math.round(darkSumB / darkInkCount),
+    };
+    const darkLab: LabColor = {
+      L: darkSumL / darkInkCount,
+      a: darkSumA / darkInkCount,
+      b: darkSumLabB / darkInkCount,
+    };
+
+    let nearestOther = 52;
+    for (const s of cleaned) {
+      if (s.role === 'background') continue;
+      const sLab = rgbToLab(s.rgb);
+      const dE = Math.hypot(darkLab.L - sLab.L, darkLab.a - sLab.a, darkLab.b - sLab.b);
+      if (dE >= 12 && dE < nearestOther) nearestOther = dE;
+    }
+
+    const darkSwatch: PaletteSwatch = {
+      rgb: darkRgb,
+      hex: rgbToHex(darkRgb),
+      pixelCount: Math.min(total, Math.round(darkInkCount * scaleFactor)),
+      role: 'neutral',
+      suggestedDeltaE: Math.round(Math.max(16, Math.min(28, nearestOther * 0.45))),
+    };
+
+    // Deduplicate any existing near-identical dark neutral swatch
+    const deduped = cleaned.filter((s) => {
+      if (s.role !== 'neutral') return true;
+      const sLab = rgbToLab(s.rgb);
+      const dE = Math.hypot(darkLab.L - sLab.L, darkLab.a - sLab.a, darkLab.b - sLab.b);
+      return dE >= 18;
+    });
+
+    // Place right after vivid chromatic swatches (so vivid curves stay first),
+    // ensuring the dark-ink swatch fits within `maxOut` even when many chromatic clusters exist.
+    const chromaticList = deduped.filter((s) => s.role === 'chromatic');
+    const restList = deduped.filter((s) => s.role !== 'chromatic');
+    const maxChromatic = Math.max(0, maxOut - 1);
+    const ordered = [
+      ...chromaticList.slice(0, maxChromatic),
+      darkSwatch,
+      ...restList,
+    ];
+    return {
+      swatches: ordered.slice(0, maxOut),
+      backgroundRgb,
+    };
+  }
+
   return {
-    swatches: cleaned.slice(0, Math.max(1, maxColors)),
+    swatches: cleaned.slice(0, maxOut),
     backgroundRgb,
   };
 }

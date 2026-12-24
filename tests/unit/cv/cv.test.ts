@@ -29,6 +29,7 @@ import {
   deltaOklab,
   detectBoxPlotsSync,
   detectErrorBarsSync,
+  detectLegendBoxesSync,
   detectPlotBoxSync,
   encodeMaskRle,
   extractPaletteSync,
@@ -1934,5 +1935,309 @@ describe('Error-bar separation in extractBlobMarkers, snapMarkerSync & classifyI
     );
     expect(darkOnlyRes.kind).toBe('scatter-marker');
     expect(colorDistance(darkOnlyRes.suggestedColor, black, 'lab76')).toBeLessThan(6);
+  });
+});
+
+/* ============================================================================
+ * 11. Real-World Condensed-Matter Plot Extraction:
+ *     Hollow Markers on Curves, Filled Dots on Curves, Legend Exclusion,
+ *     Hollow-Circle Skeleton Micro-Loop Prevention, and Interior Black Swatch
+ * ============================================================================ */
+
+describe('Real-world plot CV: hollow markers, dots-on-curves, legend exclusion & dark-ink palette', () => {
+  function drawHollowCircle(
+    buf: Uint8ClampedArray,
+    width: number,
+    height: number,
+    cx: number,
+    cy: number,
+    outerR: number,
+    innerR: number,
+    strokeColor: RgbColor,
+    bgColor: RgbColor,
+  ): void {
+    drawCircle(buf, width, height, cx, cy, outerR, strokeColor, true);
+    drawCircle(buf, width, height, cx, cy, innerR, bgColor, true);
+  }
+
+  it('recovers 100% of hollow circles (○) connected by a curve to < 0.5 px error with zero false hits on the line, AND traces skeleton-ridge without micro-loops or zigzag chords', () => {
+    const W = 460;
+    const H = 260;
+    const bg: RgbColor = { r: 220, g: 220, b: 220 }; // Gray paper #DCDCDC
+    const purple: RgbColor = { r: 88, g: 58, b: 122 };
+    const img = makeBlankImage(W, H, bg);
+
+    // 8 hollow purple circles along a smooth ascending curve (mimicking LBCO Panel 1 c(x))
+    const centers = [
+      { x: 52.4, y: 210.3 },
+      { x: 102.6, y: 184.7 },
+      { x: 154.2, y: 156.5 },
+      { x: 205.8, y: 129.4 },
+      { x: 256.3, y: 105.6 },
+      { x: 308.5, y: 85.2 },
+      { x: 358.7, y: 70.8 },
+      { x: 408.2, y: 62.4 },
+    ];
+
+    // Draw connecting line first, then hollow rings on top (hollow interior stays paper bg)
+    for (let i = 0; i + 1 < centers.length; i++) {
+      const a = centers[i]!;
+      const b = centers[i + 1]!;
+      drawLine(img, W, H, a.x, a.y, b.x, b.y, 2.2, purple);
+    }
+    for (const c of centers) {
+      drawHollowCircle(img, W, H, c.x, c.y, 7.2, 4.4, purple, bg);
+    }
+
+    const axis = makeLinearAxis(30, 430, 235, 30);
+
+    // 1. blob-markers must recover 100% (8/8) of hollow circles to < 0.5 px with ZERO false hits on line
+    const blobRes = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('blob-markers', purple, {
+        minBlobAreaPx: 8,
+        maxBlobAreaPx: 4000,
+        minCircularity: 0.4,
+      }),
+      axis,
+    );
+    expect(blobRes.points).toHaveLength(centers.length);
+    for (let i = 0; i < centers.length; i++) {
+      const pt = blobRes.points[i]!;
+      const exp = centers[i]!;
+      expect(Math.hypot(pt.px - exp.x, pt.py - exp.y)).toBeLessThan(0.5);
+    }
+
+    // 2. skeleton-ridge on the exact same hollow-circle curve must trace smoothly left-to-right
+    //    with ZERO backward zigzag chords or micro-loops!
+    const skelRes = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('skeleton-ridge', purple, { dxPx: 8, smoothWindow: 3 }),
+      axis,
+    );
+    expect(skelRes.points.length).toBeGreaterThan(35);
+    for (let i = 1; i < skelRes.points.length; i++) {
+      const prev = skelRes.points[i - 1]!;
+      const curr = skelRes.points[i]!;
+      // Strictly forward progression (no backward micro-loop or cross-plot zigzag chord!)
+      expect(curr.px - prev.px).toBeGreaterThan(-2.5);
+      expect(Math.hypot(curr.px - prev.px, curr.py - prev.py)).toBeLessThan(14);
+    }
+  });
+
+  it('recovers 100% of filled dots (●) sitting directly on a same-color connecting curve with zero false hits on the line', () => {
+    const W = 440;
+    const H = 220;
+    const bg: RgbColor = { r: 220, g: 220, b: 220 };
+    const black: RgbColor = { r: 28, g: 28, b: 28 };
+    const img = makeBlankImage(W, H, bg);
+
+    // 7 filled black circles (r = 5.2 px) connected by a same-color 2.4px black curve
+    const centers = [
+      { x: 50.3, y: 78.6 },
+      { x: 105.7, y: 106.4 },
+      { x: 162.4, y: 128.2 },
+      { x: 220.6, y: 143.8 },
+      { x: 278.2, y: 154.5 },
+      { x: 335.8, y: 161.2 },
+      { x: 392.4, y: 166.7 },
+    ];
+    for (let i = 0; i + 1 < centers.length; i++) {
+      const a = centers[i]!;
+      const b = centers[i + 1]!;
+      drawLine(img, W, H, a.x, a.y, b.x, b.y, 2.4, black);
+    }
+    for (const c of centers) {
+      drawCircle(img, W, H, c.x, c.y, 5.2, black, true);
+    }
+
+    // Also draw a plain 2.4px same-color curve elsewhere with ZERO dots -> must yield 0 false positives!
+    drawLine(img, W, H, 60, 35, 380, 48, 2.4, black);
+
+    const axis = makeLinearAxis(30, 410, 200, 20);
+    const res = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('blob-markers', black, {
+        minBlobAreaPx: 12,
+        maxBlobAreaPx: 4000,
+        minCircularity: 0.4,
+      }),
+      axis,
+    );
+
+    expect(res.points).toHaveLength(centers.length);
+    for (let i = 0; i < centers.length; i++) {
+      const pt = res.points[i]!;
+      const exp = centers[i]!;
+      expect(Math.hypot(pt.px - exp.x, pt.py - exp.y)).toBeLessThan(0.6);
+    }
+  });
+
+  it('detects bordered interior legend boxes via detectLegendBoxesSync and excludes 100% of legend symbols in runExtractionSync', () => {
+    const W = 520;
+    const H = 360;
+    const bg: RgbColor = { r: 220, g: 220, b: 220 };
+    const spine: RgbColor = { r: 30, g: 30, b: 30 };
+    const legBorder: RgbColor = { r: 145, g: 145, b: 145 };
+    const red: RgbColor = { r: 175, g: 35, b: 40 };
+    const blue: RgbColor = { r: 25, g: 85, b: 155 };
+    const img = makeBlankImage(W, H, bg);
+
+    // Outer plot box [60..480] x [30..310]
+    fillRect(img, W, H, 60, 30, 420, 2, spine);
+    fillRect(img, W, H, 60, 309, 420, 2, spine);
+    fillRect(img, W, H, 60, 30, 2, 281, spine);
+    fillRect(img, W, H, 479, 30, 2, 281, spine);
+
+    // Real data: 5 red scatter dots on the left/bottom
+    const realRedDots = [
+      { x: 95, y: 265 },
+      { x: 145, y: 235 },
+      { x: 195, y: 205 },
+      { x: 245, y: 178 },
+      { x: 295, y: 155 },
+    ];
+    for (const d of realRedDots) drawCircle(img, W, H, d.x, d.y, 5, red, true);
+
+    // Real data: continuous blue curve across bottom half
+    drawLine(img, W, H, 80, 280, 440, 210, 3, blue);
+
+    // Interior bordered legend box in top-right quadrant [300..470] x [42..142] (170x100)
+    fillRect(img, W, H, 300, 42, 170, 2, legBorder);
+    fillRect(img, W, H, 300, 140, 170, 2, legBorder);
+    fillRect(img, W, H, 300, 42, 2, 100, legBorder);
+    fillRect(img, W, H, 468, 42, 2, 100, legBorder);
+
+    // Legend symbols (MUST be excluded!) + realistic rows of dark glyph blobs
+    drawCircle(img, W, H, 318, 66, 5, red, true);
+    drawLine(img, W, H, 310, 96, 328, 96, 3, blue);
+    drawCircle(img, W, H, 318, 122, 5, red, true);
+    for (const rowY of [61, 91, 117]) {
+      // Simulate 8 small character glyphs per legend text row
+      for (let k = 0; k < 8; k++) {
+        fillRect(img, W, H, 340 + k * 12, rowY, 7, 10, spine);
+      }
+    }
+
+    const plotBox = { x: 60, y: 30, width: 420, height: 280 };
+    const legends = detectLegendBoxesSync(img, W, H, plotBox);
+    expect(legends).toHaveLength(1);
+    expect(Math.abs(legends[0]!.x - 300)).toBeLessThan(6);
+    expect(Math.abs(legends[0]!.y - 42)).toBeLessThan(6);
+    expect(Math.abs(legends[0]!.width - 170)).toBeLessThan(8);
+    expect(Math.abs(legends[0]!.height - 100)).toBeLessThan(8);
+
+    const plotPoly = [
+      { px: 64, py: 34 },
+      { px: 476, py: 34 },
+      { px: 476, py: 306 },
+      { px: 64, py: 306 },
+    ];
+    const axis = makeLinearAxis(60, 480, 310, 30);
+
+    // Scatter extraction must return ONLY the 5 real red dots (0 legend red dots!)
+    const redRes = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('blob-markers', red, { clipToPlotBox: true }),
+      axis,
+      plotPoly,
+    );
+    expect(redRes.points).toHaveLength(realRedDots.length);
+    expect(redRes.points.every((p) => !(p.px >= 298 && p.py <= 144))).toBe(true);
+
+    // Curve extraction must return ONLY the bottom blue curve (0 legend blue line points!)
+    const blueRes = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('skeleton-ridge', blue, { clipToPlotBox: true, dxPx: 10 }),
+      axis,
+      plotPoly,
+    );
+    expect(blueRes.points.length).toBeGreaterThan(25);
+    expect(blueRes.points.every((p) => !(p.px >= 298 && p.py <= 144))).toBe(true);
+
+    // Post-OCR calibrated tick-pin polygon inset ~24px inside outer spines (Matplotlib 5% margin!):
+    // corner legend at [300..470] x [42..142] extends past tick-pin rect [84..456] x [54..286],
+    // yet expandToEnclosingSpineBox MUST still detect & exclude 100% of legend symbols!
+    const calibratedTickPoly = [
+      { px: 84, py: 54 },
+      { px: 456, py: 54 },
+      { px: 456, py: 286 },
+      { px: 84, py: 286 },
+    ];
+    const tickBoxLegends = detectLegendBoxesSync(img, W, H, {
+      x: 84,
+      y: 54,
+      width: 372,
+      height: 232,
+    });
+    expect(tickBoxLegends).toHaveLength(1);
+    const calibratedRedRes = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('blob-markers', red, { clipToPlotBox: true }),
+      axis,
+      calibratedTickPoly,
+    );
+    expect(calibratedRedRes.points).toHaveLength(realRedDots.length);
+    expect(calibratedRedRes.points.every((p) => !(p.px >= 298 && p.py <= 144))).toBe(true);
+  });
+
+  it('surfaces a clean interior dark/black data curve swatch in extractPaletteSync (both masked and unmasked)', () => {
+    const W = 320;
+    const H = 220;
+    const bg: RgbColor = { r: 220, g: 220, b: 220 };
+    const red: RgbColor = { r: 175, g: 40, b: 45 };
+    const blue: RgbColor = { r: 30, g: 95, b: 165 };
+    const black: RgbColor = { r: 24, g: 24, b: 24 };
+    const img = makeBlankImage(W, H, bg);
+
+    // Outer frame + 2 vivid curves + 1 interior black curve with black dots
+    fillRect(img, W, H, 30, 20, 260, 2, black);
+    fillRect(img, W, H, 30, 198, 260, 2, black);
+    fillRect(img, W, H, 30, 20, 2, 180, black);
+    fillRect(img, W, H, 288, 20, 2, 180, black);
+
+    drawLine(img, W, H, 45, 45, 130, 145, 3, red);
+    drawLine(img, W, H, 45, 175, 130, 145, 3, blue);
+    drawLine(img, W, H, 130, 145, 275, 180, 3, black);
+    for (const bx of [150, 185, 220, 255]) {
+      drawCircle(img, W, H, bx, 145 + ((bx - 130) / 145) * 35, 4.5, black, true);
+    }
+
+    // Masked to plot interior inset 6px from spines
+    const mask = createMask(W, H);
+    applyBoxMask(mask, W, H, { x: 36, y: 26, width: 248, height: 168 }, false);
+
+    const maskedPal = extractPaletteSync(img, W, H, mask, 6);
+    const hasDarkMasked = maskedPal.swatches.some(
+      (s) => rgbToLab(s.rgb).L < 42 && Math.hypot(rgbToLab(s.rgb).a, rgbToLab(s.rgb).b) < 14,
+    );
+    expect(hasDarkMasked).toBe(true);
+    // Vivid chromatic curves stay first before the dark neutral swatch
+    expect(maskedPal.swatches[0]!.role).toBe('chromatic');
+
+    // Unmasked (10%-inset interior scan) also surfaces the interior dark curve swatch
+    const unmaskedPal = extractPaletteSync(img, W, H, null, 6);
+    const hasDarkUnmasked = unmaskedPal.swatches.some(
+      (s) => rgbToLab(s.rgb).L < 42 && Math.hypot(rgbToLab(s.rgb).a, rgbToLab(s.rgb).b) < 14,
+    );
+    expect(hasDarkUnmasked).toBe(true);
   });
 });

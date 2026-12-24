@@ -724,10 +724,10 @@ export function classifyGlyphPatch(
 
   const isLikelyDot =
     topo.holeCount === 0 &&
-    topo.aspectRatio >= 0.42 &&
-    topo.aspectRatio <= 2.2 &&
-    topo.fillRatio >= 0.4 &&
-    ((hasLine && relH <= 0.38 && bw <= Math.max(5, 0.46 * lineContext.lineHeight) && relBot >= 0.62) ||
+    topo.aspectRatio >= 0.4 &&
+    topo.aspectRatio <= 2.3 &&
+    topo.fillRatio >= 0.28 &&
+    ((hasLine && relH <= 0.42 && bw <= Math.max(5, 0.48 * lineContext.lineHeight) && relBot >= 0.6) ||
       (!hasLine && bw <= 4 && bh <= 4));
 
   const isLikelyMinus =

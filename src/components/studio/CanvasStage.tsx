@@ -507,6 +507,9 @@ export function CanvasStage() {
   const colorbarDraft = useStudioStore((s) => s.colorbarDraft);
   const heatmapLineDraft = useStudioStore((s) => s.heatmapLineDraft);
   const activeCurveFit = useStudioStore((s) => s.activeCurveFit);
+  const extractionAlgorithm = useStudioStore(
+    (s) => s.project.extractionParams.algorithm,
+  );
   const templateBox = useStudioStore((s) => s.project.extractionParams.templateBox);
   const inkCheckReport = useStudioStore((s) => s.inkCheckReport);
   const detectedPlotBoxOffer = useStudioStore((s) => s.detectedPlotBoxOffer);
@@ -611,18 +614,22 @@ export function CanvasStage() {
     }
   }, [activeTool, selectedPointId]);
 
-  // Spatial fit-to-view: centers figure gracefully inside open canvas area
+  // Spatial fit-to-view: reserves generous safe-area margins around top bar, assist banner, dock & inspector
   useEffect(() => {
     if (!processedCanvas || stageSize.width <= 0 || stageSize.height <= 0) return;
     const { inspectorOpen } = useStudioStore.getState();
     const isDesktopWithInspector = stageSize.width >= 1024 && inspectorOpen;
-    const padTop = stageSize.width <= 960 ? 116 : 74;
-    const padBottom = stageSize.width <= 768 ? 118 : 78;
-    const padLeft = stageSize.width <= 768 ? 18 : 40;
-    const padRight = isDesktopWithInspector ? 348 : stageSize.width <= 768 ? 18 : 40;
+    const topPad = stageSize.width <= 960 ? 116 : 94;
+    const bottomPad = stageSize.width <= 768 ? 118 : 104;
+    const leftPad = stageSize.width <= 768 ? 18 : 28;
+    const rightPad = isDesktopWithInspector
+      ? 340
+      : stageSize.width <= 768
+        ? 18
+        : 28;
 
-    const availW = Math.max(120, stageSize.width - padLeft - padRight);
-    const availH = Math.max(120, stageSize.height - padTop - padBottom);
+    const availW = Math.max(120, stageSize.width - leftPad - rightPad);
+    const availH = Math.max(120, stageSize.height - topPad - bottomPad);
     const fitZoom = Math.max(
       0.2,
       Math.min(
@@ -630,8 +637,8 @@ export function CanvasStage() {
         Math.min(availW / processedCanvas.width, availH / processedCanvas.height),
       ),
     );
-    const nextPanX = padLeft + (availW - processedCanvas.width * fitZoom) / 2;
-    const nextPanY = padTop + (availH - processedCanvas.height * fitZoom) / 2;
+    const nextPanX = leftPad + (availW - processedCanvas.width * fitZoom) / 2;
+    const nextPanY = topPad + (availH - processedCanvas.height * fitZoom) / 2;
     setViewport(fitZoom, nextPanX, nextPanY);
   }, [fitRequestTick, processedCanvas, stageSize.width, stageSize.height, setViewport]);
 
@@ -944,6 +951,13 @@ export function CanvasStage() {
         ? { cx: toSX(cursorPx.px), cy: toSY(cursorPx.py) }
         : null;
 
+    const isScatterAlgorithm =
+      extractionAlgorithm === 'blob-markers' ||
+      extractionAlgorithm === 'marker-finder' ||
+      extractionAlgorithm === 'template-matcher';
+    const maxForwardJumpDx = 0.28 * processedCanvas.width;
+    const maxAbsJumpDy = 0.35 * processedCanvas.height;
+
     for (const ds of datasets) {
       if (!ds.visible) continue;
       const isActiveDs = ds.id === activeDatasetId;
@@ -953,25 +967,44 @@ export function CanvasStage() {
           ? '#f3f4f6'
           : ds.color;
 
+      const hasErrorBars = ds.points.some((p) => Boolean(p.errPx));
+      const isDiscreteScatter =
+        isScatterAlgorithm || (ds.points.length <= 25 && hasErrorBars);
+
       const includedPts = ds.points.filter((p) => !p.excluded);
-      if (includedPts.length > 1) {
+      if (!isDiscreteScatter && includedPts.length > 1) {
         ctx.save();
         ctx.beginPath();
-        includedPts.forEach((pt, idx) => {
+        let hasAnySegment = false;
+        for (let idx = 0; idx < includedPts.length; idx++) {
+          const pt = includedPts[idx]!;
           const sx = toSX(pt.px);
           const sy = toSY(pt.py);
-          if (idx === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
-        });
-        ctx.setLineDash(getDashPattern(ds.lineDash));
-        ctx.strokeStyle = haloColor;
-        ctx.lineWidth = 3;
-        ctx.globalAlpha = 0.65;
-        ctx.stroke();
-        ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = isActiveDs ? 1.6 : 1.15;
-        ctx.globalAlpha = isActiveDs ? 0.88 : 0.55;
-        ctx.stroke();
+          if (idx === 0) {
+            ctx.moveTo(sx, sy);
+            continue;
+          }
+          const prev = includedPts[idx - 1]!;
+          const dx = pt.px - prev.px;
+          const absDy = Math.abs(pt.py - prev.py);
+          if (dx > maxForwardJumpDx || absDy > maxAbsJumpDy || dx < -40) {
+            ctx.moveTo(sx, sy);
+          } else {
+            ctx.lineTo(sx, sy);
+            hasAnySegment = true;
+          }
+        }
+        if (hasAnySegment) {
+          ctx.setLineDash(getDashPattern(ds.lineDash));
+          ctx.strokeStyle = haloColor;
+          ctx.lineWidth = 3;
+          ctx.globalAlpha = 0.65;
+          ctx.stroke();
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = isActiveDs ? 1.6 : 1.15;
+          ctx.globalAlpha = isActiveDs ? 0.88 : 0.55;
+          ctx.stroke();
+        }
         ctx.restore();
       }
 
@@ -1803,6 +1836,7 @@ export function CanvasStage() {
     selectedPointId,
     selectedPointIds,
     activeTool,
+    extractionAlgorithm,
     showVerificationOverlay,
     activeCurveFit,
     activeAxis,

@@ -368,6 +368,884 @@ export function detectPlotBoxSync(
   };
 }
 
+interface LegendSeg1D {
+  coord: number;
+  start: number;
+  end: number;
+}
+
+function mergeLegendSegments(
+  segments: LegendSeg1D[],
+  coordTol: number,
+  gapTol: number,
+): LegendSeg1D[] {
+  if (segments.length === 0) return [];
+  const sorted = segments
+    .slice()
+    .sort((a, b) => (a.coord !== b.coord ? a.coord - b.coord : a.start - b.start));
+
+  const clusters: LegendSeg1D[][] = [];
+  for (const seg of sorted) {
+    const last = clusters[clusters.length - 1];
+    if (last && Math.abs(seg.coord - last[0]!.coord) <= coordTol) {
+      last.push(seg);
+    } else {
+      clusters.push([seg]);
+    }
+  }
+
+  const merged: LegendSeg1D[] = [];
+  for (const group of clusters) {
+    group.sort((a, b) => a.start - b.start);
+    let curStart = group[0]!.start;
+    let curEnd = group[0]!.end;
+    let coordW = group[0]!.coord * (curEnd - curStart + 1);
+    let wSum = curEnd - curStart + 1;
+
+    for (let i = 1; i < group.length; i++) {
+      const s = group[i]!;
+      if (s.start <= curEnd + gapTol) {
+        if (s.end > curEnd) curEnd = s.end;
+        const w = s.end - s.start + 1;
+        coordW += s.coord * w;
+        wSum += w;
+      } else {
+        merged.push({
+          coord: Math.round(coordW / wSum),
+          start: curStart,
+          end: curEnd,
+        });
+        curStart = s.start;
+        curEnd = s.end;
+        const w = s.end - s.start + 1;
+        coordW = s.coord * w;
+        wSum = w;
+      }
+    }
+    merged.push({
+      coord: Math.round(coordW / wSum),
+      start: curStart,
+      end: curEnd,
+    });
+  }
+  return merged;
+}
+
+/**
+ * Expand a tick-calibrated inner plot rect outward to its nearest enclosing dark outer spines
+ * (stopping strictly at the first spine on each side so stacked sibling panels are never crossed).
+ * Ensures corner legend boxes tucked into Matplotlib/Origin axis margins (between extreme tick
+ * pins and outer spines) retain all 4 borders during legend detection.
+ */
+function expandToEnclosingSpineBox(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  box: RectPx,
+): RectPx {
+  const bx0 = Math.max(0, Math.min(width - 1, Math.round(box.x)));
+  const by0 = Math.max(0, Math.min(height - 1, Math.round(box.y)));
+  const bx1 = Math.max(bx0, Math.min(width - 1, Math.round(box.x + box.width)));
+  const by1 = Math.max(by0, Math.min(height - 1, Math.round(box.y + box.height)));
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+  if (bw < 40 || bh < 35) return box;
+
+  // Estimate dominant background luminance inside box
+  const hist = new Uint32Array(256);
+  const stepX = Math.max(2, Math.floor(bw / 48));
+  const stepY = Math.max(2, Math.floor(bh / 48));
+  for (let y = by0; y <= by1; y += stepY) {
+    const row = y * width;
+    for (let x = bx0; x <= bx1; x += stepX) {
+      const off = (row + x) * 4;
+      const lum = (77 * rgba[off]! + 150 * rgba[off + 1]! + 29 * rgba[off + 2]!) >> 8;
+      hist[lum] = hist[lum]! + 1;
+    }
+  }
+  let bgLuma = 255;
+  let bestH = 0;
+  for (let i = 0; i < 256; i++) {
+    const v = (i > 0 ? hist[i - 1]! : 0) + hist[i]! + (i < 255 ? hist[i + 1]! : 0);
+    if (v > bestH) {
+      bestH = v;
+      bgLuma = i;
+    }
+  }
+
+  const spineContrast =
+    bgLuma >= 120 ? Math.min(72, Math.max(46, Math.round(bgLuma * 0.3))) : 52;
+  const edgeDelta =
+    bgLuma >= 120 ? Math.min(32, Math.max(22, Math.round(bgLuma * 0.14))) : 26;
+
+  const lumaAt = (x: number, y: number): number => {
+    const off = (y * width + x) * 4;
+    return (77 * rgba[off]! + 150 * rgba[off + 1]! + 29 * rgba[off + 2]!) >> 8;
+  };
+
+  // Sample vertical spine occupancy along [yStart..yEnd] at column x (with +-1px tolerance)
+  const vSampleStep = Math.max(1, Math.floor(bh / 96));
+  const vertSpineOcc = (x: number, yStart: number, yEnd: number): number => {
+    if (x < 1 || x >= width - 1 || yEnd <= yStart) return 0;
+    let total = 0;
+    let hits = 0;
+    const xl = Math.max(0, x - 2);
+    const xr = Math.min(width - 1, x + 2);
+    for (let y = yStart; y <= yEnd; y += vSampleStep) {
+      total++;
+      let hit = false;
+      for (let dx = -1; dx <= 1; dx++) {
+        const cx = x + dx;
+        if (cx < 0 || cx >= width) continue;
+        const g = lumaAt(cx, y);
+        if (Math.abs(g - bgLuma) >= spineContrast) {
+          const dL = Math.abs(g - lumaAt(xl, y));
+          const dR = Math.abs(g - lumaAt(xr, y));
+          if (dL >= edgeDelta || dR >= edgeDelta) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) hits++;
+    }
+    return total > 0 ? hits / total : 0;
+  };
+
+  // Sample horizontal spine occupancy along [xStart..xEnd] at row y (with +-1px tolerance)
+  const hSampleStep = Math.max(1, Math.floor(bw / 96));
+  const horizSpineOcc = (y: number, xStart: number, xEnd: number): number => {
+    if (y < 1 || y >= height - 1 || xEnd <= xStart) return 0;
+    let total = 0;
+    let hits = 0;
+    const yu = Math.max(0, y - 2);
+    const yd = Math.min(height - 1, y + 2);
+    for (let x = xStart; x <= xEnd; x += hSampleStep) {
+      total++;
+      let hit = false;
+      for (let dy = -1; dy <= 1; dy++) {
+        const cy = y + dy;
+        if (cy < 0 || cy >= height) continue;
+        const g = lumaAt(x, cy);
+        if (Math.abs(g - bgLuma) >= spineContrast) {
+          const dU = Math.abs(g - lumaAt(x, yu));
+          const dD = Math.abs(g - lumaAt(x, yd));
+          if (dU >= edgeDelta || dD >= edgeDelta) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) hits++;
+    }
+    return total > 0 ? hits / total : 0;
+  };
+
+  const maxPadX = Math.min(140, Math.max(24, Math.round(bw * 0.22)));
+  const maxPadY = Math.min(140, Math.max(24, Math.round(bh * 0.25)));
+  const occThresh = 0.65;
+
+  const findSpineOutwardX = (startX: number, dir: -1 | 1): number => {
+    // Check if startX (within +-2px) is already on the outer spine
+    for (let d = 0; d <= 2; d++) {
+      const cx = startX + dir * d;
+      if (vertSpineOcc(cx, by0, by1) >= occThresh) return cx;
+    }
+    // Scan strictly outward to the FIRST full-height enclosing spine
+    for (let d = 3; d <= maxPadX; d++) {
+      const cx = startX + dir * d;
+      if (cx <= 0 || cx >= width - 1) break;
+      if (vertSpineOcc(cx, by0, by1) >= occThresh) {
+        // Refine +/-2px to peak spine center
+        let bestX = cx;
+        let bestO = vertSpineOcc(cx, by0, by1);
+        for (let r = 1; r <= 2; r++) {
+          const rx = cx + dir * r;
+          const o = vertSpineOcc(rx, by0, by1);
+          if (o > bestO) {
+            bestO = o;
+            bestX = rx;
+          }
+        }
+        return bestX;
+      }
+    }
+    return startX;
+  };
+
+  const findSpineOutwardY = (startY: number, dir: -1 | 1): number => {
+    for (let d = 0; d <= 2; d++) {
+      const cy = startY + dir * d;
+      if (horizSpineOcc(cy, bx0, bx1) >= occThresh) return cy;
+    }
+    for (let d = 3; d <= maxPadY; d++) {
+      const cy = startY + dir * d;
+      if (cy <= 0 || cy >= height - 1) break;
+      if (horizSpineOcc(cy, bx0, bx1) >= occThresh) {
+        let bestY = cy;
+        let bestO = horizSpineOcc(cy, bx0, bx1);
+        for (let r = 1; r <= 2; r++) {
+          const ry = cy + dir * r;
+          const o = horizSpineOcc(ry, bx0, bx1);
+          if (o > bestO) {
+            bestO = o;
+            bestY = ry;
+          }
+        }
+        return bestY;
+      }
+    }
+    return startY;
+  };
+
+  const outL = findSpineOutwardX(bx0, -1);
+  const outR = findSpineOutwardX(bx1, 1);
+  const outT = findSpineOutwardY(by0, -1);
+  const outB = findSpineOutwardY(by1, 1);
+
+  return {
+    x: outL,
+    y: outT,
+    width: Math.max(1, outR - outL),
+    height: Math.max(1, outB - outT),
+  };
+}
+
+/**
+ * Automatically detect bordered legend boxes strictly inside `plotBox` (inset >= 4px from outer spines).
+ * Handles crisp black, slate, and gray Matplotlib/Origin/PRB legend borders (including rounded corners,
+ * 3-sided spine-adjacent legends, and calibrated tick-pin rects inset inside outer axis margins),
+ * validating text-like interior rows so valid curves and inset sub-plots are never mistakenly masked.
+ */
+export function detectLegendBoxesSync(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  plotBox: RectPx,
+): RectPx[] {
+  if (width < 40 || height < 40) return [];
+  if (plotBox.width < 70 || plotBox.height < 55) return [];
+
+  // Snap outward to the enclosing outer panel spines if `plotBox` came from interior tick pins
+  // (e.g. OCR-calibrated plots with 5% Matplotlib axis margins) or a pre-inset panel polygon.
+  const effectiveBox = expandToEnclosingSpineBox(rgba, width, height, plotBox);
+  const pw = effectiveBox.width;
+  const ph = effectiveBox.height;
+  if (pw < 70 || ph < 55) return [];
+
+  // Strictly inset >= 4px from all 4 outer plot spines
+  const inset = 4;
+  const x0 = Math.max(2, Math.floor(effectiveBox.x + inset));
+  const y0 = Math.max(2, Math.floor(effectiveBox.y + inset));
+  const x1 = Math.min(width - 3, Math.ceil(effectiveBox.x + pw - inset));
+  const y1 = Math.min(height - 3, Math.ceil(effectiveBox.y + ph - inset));
+  const roiW = x1 - x0 + 1;
+  const roiH = y1 - y0 + 1;
+  if (roiW < 30 || roiH < 24) return [];
+
+  // Build padded grayscale buffer (3px padding around ROI for clean orthogonal edge differentials)
+  const pad = 3;
+  const gx0 = Math.max(0, x0 - pad);
+  const gy0 = Math.max(0, y0 - pad);
+  const gx1 = Math.min(width - 1, x1 + pad);
+  const gy1 = Math.min(height - 1, y1 + pad);
+  const gw = gx1 - gx0 + 1;
+  const gh = gy1 - gy0 + 1;
+
+  const gray = new Uint8Array(gw * gh);
+  const chroma = new Uint8Array(gw * gh);
+  const hist = new Uint32Array(256);
+
+  for (let y = gy0; y <= gy1; y++) {
+    const gRow = y * width;
+    const lRow = (y - gy0) * gw;
+    const inRoiY = y >= y0 && y <= y1;
+    for (let x = gx0; x <= gx1; x++) {
+      const off = (gRow + x) * 4;
+      const r = rgba[off]!;
+      const g = rgba[off + 1]!;
+      const b = rgba[off + 2]!;
+      const lum = (77 * r + 150 * g + 29 * b) >> 8;
+      const lx = x - gx0;
+      gray[lRow + lx] = lum;
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+      chroma[lRow + lx] = maxC - minC;
+      if (inRoiY && x >= x0 && x <= x1 && ((x + y) & 1) === 0) {
+        hist[lum] = hist[lum]! + 1;
+      }
+    }
+  }
+
+  // Dominant plot background luminance inside plotBox (3-bin smoothed mode)
+  let bgLuma = 255;
+  let bestHist = 0;
+  for (let i = 0; i < 256; i++) {
+    const v = (i > 0 ? hist[i - 1]! : 0) + hist[i]! + (i < 255 ? hist[i + 1]! : 0);
+    if (v > bestHist) {
+      bestHist = v;
+      bgLuma = i;
+    }
+  }
+
+  // Edge-aware thin horizontal & vertical border candidate maps inside ROI
+  const edgeH = new Uint8Array(roiW * roiH);
+  const edgeV = new Uint8Array(roiW * roiH);
+  const contrastThresh = 22;
+  const gradThresh = 16;
+
+  for (let ry = 0; ry < roiH; ry++) {
+    const ly = y0 + ry - gy0;
+    const lRow = ly * gw;
+    const rRow = ry * roiW;
+    const up1 = (ly - 1) * gw;
+    const dn1 = (ly + 1) * gw;
+    const up2 = Math.max(0, ly - 2) * gw;
+    const dn2 = Math.min(gh - 1, ly + 2) * gw;
+    const up3 = Math.max(0, ly - 3) * gw;
+    const dn3 = Math.min(gh - 1, ly + 3) * gw;
+
+    for (let rx = 0; rx < roiW; rx++) {
+      const lx = x0 + rx - gx0;
+      const g = gray[lRow + lx]!;
+      const bgDiff = Math.abs(g - bgLuma);
+
+      // Horizontal border edge (thin 1-3px line contrasting with bg OR crisp semi-opaque legend fill edge)
+      const dUp = Math.max(Math.abs(g - gray[up1 + lx]!), Math.abs(g - gray[up2 + lx]!));
+      const dDn = Math.max(Math.abs(g - gray[dn1 + lx]!), Math.abs(g - gray[dn2 + lx]!));
+      const dUp3 = Math.abs(g - gray[up3 + lx]!);
+      const dDn3 = Math.abs(g - gray[dn3 + lx]!);
+      if (
+        (bgDiff >= contrastThresh && (dUp >= gradThresh || dDn >= gradThresh) && (dUp3 >= 14 || dDn3 >= 14)) ||
+        (dUp >= 24 && dDn >= 24)
+      ) {
+        edgeH[rRow + rx] = 1;
+      }
+
+      // Vertical border edge
+      const lxM1 = Math.max(0, lx - 1);
+      const lxP1 = Math.min(gw - 1, lx + 1);
+      const lxM2 = Math.max(0, lx - 2);
+      const lxP2 = Math.min(gw - 1, lx + 2);
+      const lxM3 = Math.max(0, lx - 3);
+      const lxP3 = Math.min(gw - 1, lx + 3);
+      const dLt = Math.max(Math.abs(g - gray[lRow + lxM1]!), Math.abs(g - gray[lRow + lxM2]!));
+      const dRt = Math.max(Math.abs(g - gray[lRow + lxP1]!), Math.abs(g - gray[lRow + lxP2]!));
+      const dLt3 = Math.abs(g - gray[lRow + lxM3]!);
+      const dRt3 = Math.abs(g - gray[lRow + lxP3]!);
+      if (
+        (bgDiff >= contrastThresh && (dLt >= gradThresh || dRt >= gradThresh) && (dLt3 >= 14 || dRt3 >= 14)) ||
+        (dLt >= 24 && dRt >= 24)
+      ) {
+        edgeV[rRow + rx] = 1;
+      }
+    }
+  }
+
+  const minLegW = Math.max(24, Math.round(pw * 0.15));
+  const maxLegW = Math.round(pw * 0.65);
+  const minLegH = Math.max(18, Math.round(ph * 0.1));
+  const maxLegH = Math.round(ph * 0.55);
+
+  const minSegW = Math.max(18, Math.round(minLegW * 0.65));
+  const maxSegW = Math.round(pw * 0.72);
+  const minSegH = Math.max(14, Math.round(minLegH * 0.65));
+  const maxSegH = Math.round(ph * 0.65);
+
+  // Extract contiguous horizontal runs (allowing <= 4px gaps for crossing curves or tick artifacts)
+  const rawH: LegendSeg1D[] = [];
+  for (let ry = 0; ry < roiH; ry++) {
+    const row = ry * roiW;
+    let rx = 0;
+    while (rx < roiW) {
+      if (edgeH[row + rx] === 0) {
+        rx++;
+        continue;
+      }
+      const start = rx;
+      let end = rx;
+      let gap = 0;
+      rx++;
+      while (rx < roiW) {
+        if (edgeH[row + rx] !== 0) {
+          end = rx;
+          gap = 0;
+        } else {
+          gap++;
+          if (gap > 4) break;
+        }
+        rx++;
+      }
+      const len = end - start + 1;
+      if (len >= minSegW && len <= maxSegW) {
+        rawH.push({ coord: ry, start, end });
+      }
+    }
+  }
+
+  // Extract contiguous vertical runs
+  const rawV: LegendSeg1D[] = [];
+  for (let rx = 0; rx < roiW; rx++) {
+    let ry = 0;
+    while (ry < roiH) {
+      if (edgeV[ry * roiW + rx] === 0) {
+        ry++;
+        continue;
+      }
+      const start = ry;
+      let end = ry;
+      let gap = 0;
+      ry++;
+      while (ry < roiH) {
+        if (edgeV[ry * roiW + rx] !== 0) {
+          end = ry;
+          gap = 0;
+        } else {
+          gap++;
+          if (gap > 4) break;
+        }
+        ry++;
+      }
+      const len = end - start + 1;
+      if (len >= minSegH && len <= maxSegH) {
+        rawV.push({ coord: rx, start, end });
+      }
+    }
+  }
+
+  const hSegs = mergeLegendSegments(rawH, 2, 6)
+    .filter((s) => s.end - s.start + 1 >= minSegW && s.end - s.start + 1 <= maxSegW)
+    .sort((a, b) => b.end - b.start - (a.end - a.start))
+    .slice(0, 28);
+  const vSegs = mergeLegendSegments(rawV, 2, 6)
+    .filter((s) => s.end - s.start + 1 >= minSegH && s.end - s.start + 1 <= maxSegH)
+    .sort((a, b) => b.end - b.start - (a.end - a.start))
+    .slice(0, 28);
+
+  if (hSegs.length === 0 || vSegs.length === 0) return [];
+
+  const horizOcc = (ry: number, rx0: number, rx1: number): number => {
+    if (rx1 <= rx0 || ry < 0 || ry >= roiH) return 0;
+    let hits = 0;
+    for (let x = rx0; x <= rx1; x++) {
+      if (
+        edgeH[ry * roiW + x] !== 0 ||
+        (ry > 0 && edgeH[(ry - 1) * roiW + x] !== 0) ||
+        (ry + 1 < roiH && edgeH[(ry + 1) * roiW + x] !== 0)
+      ) {
+        hits++;
+      }
+    }
+    return hits / (rx1 - rx0 + 1);
+  };
+
+  const vertOcc = (rx: number, ry0: number, ry1: number): number => {
+    if (ry1 <= ry0 || rx < 0 || rx >= roiW) return 0;
+    let hits = 0;
+    for (let y = ry0; y <= ry1; y++) {
+      if (
+        edgeV[y * roiW + rx] !== 0 ||
+        (rx > 0 && edgeV[y * roiW + rx - 1] !== 0) ||
+        (rx + 1 < roiW && edgeV[y * roiW + rx + 1] !== 0)
+      ) {
+        hits++;
+      }
+    }
+    return hits / (ry1 - ry0 + 1);
+  };
+
+  // Collect candidate rectangles [l, t, r, b] in ROI coordinates from 4-sided and 3-sided intersections
+  interface RectCand {
+    l: number;
+    t: number;
+    r: number;
+    b: number;
+  }
+  const candMap = new Map<string, RectCand>();
+  const addCand = (l: number, t: number, r: number, b: number): void => {
+    const w = r - l;
+    const h = b - t;
+    if (w < minLegW || w > maxLegW || h < minLegH || h > maxLegH) return;
+    if (l < 0 || t < 0 || r >= roiW || b >= roiH) return;
+    const key = `${l >> 2}_${t >> 2}_${r >> 2}_${b >> 2}`;
+    if (!candMap.has(key)) {
+      candMap.set(key, { l, t, r, b });
+    }
+  };
+
+  const cornerTol = 12;
+  // Pair horizontal segments (top, bottom) + matching vertical segments (or 3-sided span)
+  for (let i = 0; i < hSegs.length; i++) {
+    const hA = hSegs[i]!;
+    for (let j = i + 1; j < hSegs.length; j++) {
+      const hB = hSegs[j]!;
+      const t = Math.min(hA.coord, hB.coord);
+      const b = Math.max(hA.coord, hB.coord);
+      const h = b - t;
+      if (h < minLegH || h > maxLegH) continue;
+
+      // Check shared horizontal span overlap
+      const ovL = Math.max(hA.start, hB.start);
+      const ovR = Math.min(hA.end, hB.end);
+      if (ovR - ovL < minLegW * 0.7) continue;
+
+      // Find vertical segments spanning [t, b] near the horizontal endpoints
+      const leftVs: number[] = [];
+      const rightVs: number[] = [];
+      for (const vs of vSegs) {
+        if (vs.start <= t + cornerTol && vs.end >= b - cornerTol) {
+          if (Math.abs(vs.coord - hA.start) <= cornerTol || Math.abs(vs.coord - hB.start) <= cornerTol) {
+            leftVs.push(vs.coord);
+          }
+          if (Math.abs(vs.coord - hA.end) <= cornerTol || Math.abs(vs.coord - hB.end) <= cornerTol) {
+            rightVs.push(vs.coord);
+          }
+        }
+      }
+
+      if (leftVs.length > 0 && rightVs.length > 0) {
+        for (const l of leftVs) {
+          for (const r of rightVs) {
+            addCand(l, t, r, b);
+          }
+        }
+      } else if (leftVs.length > 0) {
+        const r = Math.min(roiW - 1, Math.max(hA.end, hB.end));
+        for (const l of leftVs) addCand(l, t, r, b);
+      } else if (rightVs.length > 0) {
+        const l = Math.max(0, Math.min(hA.start, hB.start));
+        for (const r of rightVs) addCand(l, t, r, b);
+      }
+    }
+  }
+
+  // Also check 3-sided candidates anchored by 2 verticals + 1 horizontal
+  for (let i = 0; i < vSegs.length; i++) {
+    const vA = vSegs[i]!;
+    for (let j = i + 1; j < vSegs.length; j++) {
+      const vB = vSegs[j]!;
+      const l = Math.min(vA.coord, vB.coord);
+      const r = Math.max(vA.coord, vB.coord);
+      const w = r - l;
+      if (w < minLegW || w > maxLegW) continue;
+      const ovT = Math.max(vA.start, vB.start);
+      const ovB = Math.min(vA.end, vB.end);
+      if (ovB - ovT < minLegH * 0.7) continue;
+
+      for (const hs of hSegs) {
+        if (hs.start <= l + cornerTol && hs.end >= r - cornerTol) {
+          if (Math.abs(hs.coord - vA.start) <= cornerTol || Math.abs(hs.coord - vB.start) <= cornerTol) {
+            addCand(l, hs.coord, r, Math.min(roiH - 1, Math.max(vA.end, vB.end)));
+          }
+          if (Math.abs(hs.coord - vA.end) <= cornerTol || Math.abs(hs.coord - vB.end) <= cornerTol) {
+            addCand(l, Math.max(0, Math.min(vA.start, vB.start)), r, hs.coord);
+          }
+        }
+      }
+    }
+  }
+
+  if (candMap.size === 0) return [];
+
+  // Validate border continuity (>= 65% on at least 3 sides) & interior legend-like text structure
+  interface ValidLegend {
+    rect: RectPx;
+    score: number;
+  }
+  const valid: ValidLegend[] = [];
+
+  for (const cand of candMap.values()) {
+    const { l, t, r, b } = cand;
+    const bw = r - l;
+    const bh = b - t;
+    const cornerSkipX = Math.min(6, Math.floor(bw * 0.08));
+    const cornerSkipY = Math.min(6, Math.floor(bh * 0.08));
+
+    const occT = horizOcc(t, l + cornerSkipX, r - cornerSkipX);
+    const occB = horizOcc(b, l + cornerSkipX, r - cornerSkipX);
+    const occL = vertOcc(l, t + cornerSkipY, b - cornerSkipY);
+    const occR = vertOcc(r, t + cornerSkipY, b - cornerSkipY);
+
+    const sides = [occT, occB, occL, occR].sort((u, v) => v - u);
+    const strongSides = sides.filter((s) => s >= 0.65).length;
+    if (strongSides < 3) continue;
+    const top3Mean = (sides[0]! + sides[1]! + sides[2]!) / 3;
+    if (top3Mean < 0.7) continue;
+
+    // Inspect interior [l+3..r-3] x [t+3..b-3] for text-like legend entries (not empty / not inset curve plot)
+    const ix0 = l + 3;
+    const iy0 = t + 3;
+    const ix1 = r - 3;
+    const iy1 = b - 3;
+    const inW = ix1 - ix0 + 1;
+    const inH = iy1 - iy0 + 1;
+    if (inW < 14 || inH < 10) continue;
+
+    // Estimate local interior background luma (handles semi-opaque white legend box on gray plot!)
+    const inHist = new Uint32Array(256);
+    for (let ry = iy0; ry <= iy1; ry += 2) {
+      const ly = y0 + ry - gy0;
+      const lRow = ly * gw;
+      for (let rx = ix0; rx <= ix1; rx += 2) {
+        const lx = x0 + rx - gx0;
+        const gVal = gray[lRow + lx]!;
+        inHist[gVal] = inHist[gVal]! + 1;
+      }
+    }
+    let inBgLuma = bgLuma;
+    let bestInH = 0;
+    for (let i = 0; i < 256; i++) {
+      const v = (i > 0 ? inHist[i - 1]! : 0) + inHist[i]! + (i < 255 ? inHist[i + 1]! : 0);
+      if (v > bestInH) {
+        bestInH = v;
+        inBgLuma = i;
+      }
+    }
+
+    // Connected components of dark/text-like ink & chromatic ink inside the candidate box
+    const inN = inW * inH;
+    const darkMask = new Uint8Array(inN);
+    const anyInkMask = new Uint8Array(inN);
+    let darkPx = 0;
+    let anyInkPx = 0;
+
+    for (let dy = 0; dy < inH; dy++) {
+      const ly = y0 + iy0 + dy - gy0;
+      const lRow = ly * gw;
+      const dRow = dy * inW;
+      for (let dx = 0; dx < inW; dx++) {
+        const lx = x0 + ix0 + dx - gx0;
+        const gVal = gray[lRow + lx]!;
+        const ch = chroma[lRow + lx]!;
+        const diff = Math.abs(gVal - inBgLuma);
+        if (diff >= 28 || ch >= 26) {
+          anyInkMask[dRow + dx] = 1;
+          anyInkPx++;
+          if (diff >= 28 && ch < 38) {
+            darkMask[dRow + dx] = 1;
+            darkPx++;
+          }
+        }
+      }
+    }
+
+    const inkFrac = anyInkPx / inN;
+    if (inkFrac < 0.006 || inkFrac > 0.55) continue;
+
+    // Check if there is a giant plot-spanning curve (indicates an inset sub-plot, NOT a legend!)
+    const visAny = new Uint8Array(inN);
+    const q = new Int32Array(inN);
+    let hasInsetSpanningCurve = false;
+    for (let i = 0; i < inN; i++) {
+      if (anyInkMask[i] === 0 || visAny[i] !== 0) continue;
+      let head = 0;
+      let tail = 0;
+      visAny[i] = 1;
+      q[tail++] = i;
+      let cMinX = i % inW;
+      let cMaxX = cMinX;
+      let cMinY = (i - cMinX) / inW;
+      let cMaxY = cMinY;
+      while (head < tail) {
+        const cur = q[head++]!;
+        const cx = cur % inW;
+        const cy = (cur - cx) / inW;
+        if (cx < cMinX) cMinX = cx;
+        if (cx > cMaxX) cMaxX = cx;
+        if (cy < cMinY) cMinY = cy;
+        if (cy > cMaxY) cMaxY = cy;
+        for (let oy = -1; oy <= 1; oy++) {
+          const ny = cy + oy;
+          if (ny < 0 || ny >= inH) continue;
+          const nRow = ny * inW;
+          for (let ox = -1; ox <= 1; ox++) {
+            const nx = cx + ox;
+            if (nx < 0 || nx >= inW) continue;
+            const nIdx = nRow + nx;
+            if (anyInkMask[nIdx] !== 0 && visAny[nIdx] === 0) {
+              visAny[nIdx] = 1;
+              q[tail++] = nIdx;
+            }
+          }
+        }
+      }
+      const spanW = cMaxX - cMinX + 1;
+      const spanH = cMaxY - cMinY + 1;
+      // A single curve spanning >62% width AND >45% height inside the box is an inset plot, not a legend!
+      if (spanW > inW * 0.62 && spanH > inH * 0.45) {
+        hasInsetSpanningCurve = true;
+        break;
+      }
+    }
+    if (hasInsetSpanningCurve) continue;
+
+    // Find small dark text-like glyph components & group into horizontal text rows
+    interface TextBlob {
+      minX: number;
+      maxX: number;
+      cy: number;
+      bw: number;
+      bh: number;
+    }
+    const visDark = new Uint8Array(inN);
+    const textBlobs: TextBlob[] = [];
+    const wordBars: TextBlob[] = [];
+    const maxGlyphH = Math.min(28, Math.max(12, Math.round(inH * 0.45)));
+    const maxGlyphW = Math.min(30, Math.max(14, Math.round(inW * 0.35)));
+
+    for (let i = 0; i < inN; i++) {
+      if (darkMask[i] === 0 || visDark[i] !== 0) continue;
+      let head = 0;
+      let tail = 0;
+      visDark[i] = 1;
+      q[tail++] = i;
+      let cMinX = i % inW;
+      let cMaxX = cMinX;
+      let cMinY = (i - cMinX) / inW;
+      let cMaxY = cMinY;
+      let area = 0;
+
+      while (head < tail) {
+        const cur = q[head++]!;
+        area++;
+        const cx = cur % inW;
+        const cy = (cur - cx) / inW;
+        if (cx < cMinX) cMinX = cx;
+        if (cx > cMaxX) cMaxX = cx;
+        if (cy < cMinY) cMinY = cy;
+        if (cy > cMaxY) cMaxY = cy;
+        for (let oy = -1; oy <= 1; oy++) {
+          const ny = cy + oy;
+          if (ny < 0 || ny >= inH) continue;
+          const nRow = ny * inW;
+          for (let ox = -1; ox <= 1; ox++) {
+            const nx = cx + ox;
+            if (nx < 0 || nx >= inW) continue;
+            const nIdx = nRow + nx;
+            if (darkMask[nIdx] !== 0 && visDark[nIdx] === 0) {
+              visDark[nIdx] = 1;
+              q[tail++] = nIdx;
+            }
+          }
+        }
+      }
+
+      const cbw = cMaxX - cMinX + 1;
+      const cbh = cMaxY - cMinY + 1;
+      if (area >= 4 && area <= 360 && cbh >= 4 && cbh <= maxGlyphH && cbw >= 2 && cbw <= maxGlyphW) {
+        textBlobs.push({ minX: cMinX, maxX: cMaxX, cy: 0.5 * (cMinY + cMaxY), bw: cbw, bh: cbh });
+      } else if (
+        area >= 12 &&
+        cbh >= 3 &&
+        cbh <= maxGlyphH &&
+        cbw >= 8 &&
+        cbw <= inW * 0.72 &&
+        cbw / cbh >= 1.5
+      ) {
+        // Handles merged word labels or synthetic dark text bars
+        wordBars.push({ minX: cMinX, maxX: cMaxX, cy: 0.5 * (cMinY + cMaxY), bw: cbw, bh: cbh });
+      }
+    }
+
+    // Group textBlobs into horizontal text lines
+    textBlobs.sort((a, b) => a.cy - b.cy);
+    const textRows: TextBlob[][] = [];
+    for (const tb of textBlobs) {
+      const lastRow = textRows[textRows.length - 1];
+      if (lastRow) {
+        const rowCy = lastRow.reduce((s, x) => s + x.cy, 0) / lastRow.length;
+        const rowH = Math.max(...lastRow.map((x) => x.bh));
+        if (Math.abs(tb.cy - rowCy) <= Math.max(4.5, rowH * 0.5)) {
+          lastRow.push(tb);
+          continue;
+        }
+      }
+      textRows.push([tb]);
+    }
+
+    // Count genuine horizontal text rows (>= 3 closely-spaced glyph blobs in a horizontal line)
+    let validTextRowCount = 0;
+    let totalRowGlyphs = 0;
+    for (const row of textRows) {
+      if (row.length < 3) continue;
+      row.sort((a, b) => a.minX - b.minX);
+      let maxRun = 1;
+      let curRun = 1;
+      for (let k = 1; k < row.length; k++) {
+        const gap = row[k]!.minX - row[k - 1]!.maxX;
+        const maxGap = Math.max(12, Math.max(row[k]!.bh, row[k - 1]!.bh) * 1.45);
+        if (gap <= maxGap) {
+          curRun++;
+          if (curRun > maxRun) maxRun = curRun;
+        } else {
+          curRun = 1;
+        }
+      }
+      if (maxRun >= 3) {
+        validTextRowCount++;
+        totalRowGlyphs += maxRun;
+      }
+    }
+
+    // Check quadrant placement (legends overwhelmingly sit tucked into one corner/quadrant of plotBox)
+    const centerX = (l + r) * 0.5;
+    const centerY = (t + b) * 0.5;
+    const nearLeft = l <= roiW * 0.12;
+    const nearRight = r >= roiW * 0.88;
+    const nearTop = t <= roiH * 0.12;
+    const nearBot = b >= roiH * 0.88;
+    const sitsInQuadrant =
+      ((nearLeft || centerX < roiW * 0.45) || (nearRight || centerX > roiW * 0.55)) &&
+      ((nearTop || centerY < roiH * 0.45) || (nearBot || centerY > roiH * 0.55));
+
+    const hasStrongText = validTextRowCount >= 1 && totalRowGlyphs >= 4;
+    const hasWordBarRows = wordBars.length >= 2 && darkPx >= 24 && sitsInQuadrant;
+
+    if (!hasStrongText && !hasWordBarRows) continue;
+
+    const score =
+      top3Mean * 2.0 +
+      (strongSides === 4 ? 0.4 : 0) +
+      Math.min(1.2, validTextRowCount * 0.25) +
+      (sitsInQuadrant ? 0.2 : 0);
+
+    valid.push({
+      rect: {
+        x: x0 + l,
+        y: y0 + t,
+        width: bw + 1,
+        height: bh + 1,
+      },
+      score,
+    });
+  }
+
+  if (valid.length === 0) return [];
+
+  // Deduplicate overlapping boxes (keep highest-scoring clean enclosing legend frame)
+  valid.sort((a, b) => b.score - a.score);
+  const kept: RectPx[] = [];
+  for (const cand of valid) {
+    const cr = cand.rect;
+    const cArea = cr.width * cr.height;
+    const overlaps = kept.some((kr) => {
+      const ox0 = Math.max(cr.x, kr.x);
+      const oy0 = Math.max(cr.y, kr.y);
+      const ox1 = Math.min(cr.x + cr.width, kr.x + kr.width);
+      const oy1 = Math.min(cr.y + cr.height, kr.y + kr.height);
+      if (ox1 <= ox0 || oy1 <= oy0) return false;
+      const inter = (ox1 - ox0) * (oy1 - oy0);
+      return inter / Math.max(1, Math.min(cArea, kr.width * kr.height)) > 0.3;
+    });
+    if (!overlaps) {
+      kept.push(cr);
+      if (kept.length >= 3) break;
+    }
+  }
+
+  return kept;
+}
+
 /** Estimate periodic spacing via 1D RANSAC / pairwise gap voting */
 function estimatePeriodicSpacing(positions: number[], minSpan: number): number | undefined {
   if (positions.length < 2) return undefined;

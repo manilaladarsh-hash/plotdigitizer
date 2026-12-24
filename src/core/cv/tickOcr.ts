@@ -212,8 +212,12 @@ export function detectPlotPanelsSync(
 
   const spineH = new Uint8Array(sw * sh);
   const spineV = new Uint8Array(sw * sh);
-  const spineContrastThresh = bgLuma >= 120 ? 78 : 58;
-  const edgeDeltaThresh = 34;
+  // Adaptive contrast threshold handles white paper, gray #DCDCDC/#C1C1C1 figures, and dark mode
+  // while still ignoring pale gray gridlines (#E2E8F0 / #CCCCCC).
+  const spineContrastThresh =
+    bgLuma >= 120 ? Math.min(72, Math.max(48, Math.round(bgLuma * 0.32))) : 52;
+  const edgeDeltaThresh =
+    bgLuma >= 120 ? Math.min(34, Math.max(24, Math.round(bgLuma * 0.15))) : 28;
 
   for (let y = 2; y < sh - 2; y++) {
     const rU2 = (y - 2) * sw;
@@ -702,8 +706,17 @@ function buildBandInkRoi(
   const h = cy1 - cy0 + 1;
   const ink = new Float32Array(w * h);
   const bgLab = rgbToLab(bgRgb);
-  const lightPaper = bgLab.L >= 50;
+  const bgLuma = 0.299 * bgRgb.r + 0.587 * bgRgb.g + 0.114 * bgRgb.b;
+  const lightPaper = bgLuma >= 115;
   const normDenom = Math.max(32, (lightPaper ? bgLab.L : 100 - bgLab.L) * 0.62);
+
+  // Adaptive local-background luma contrast ramps:
+  // - hysteresis growth begins at bgLuma - 22 (ink >= 0.16)
+  // - seed core begins at bgLuma - 32 (ink >= 0.30)
+  // This reads gray-paper (#DCDCDC / #C1C1C1) serif ticks accurately while ignoring paper noise.
+  const growDelta = 22;
+  const seedDelta = 32;
+  const fullDelta = Math.max(72, Math.min(135, (lightPaper ? bgLuma : 255 - bgLuma) * 0.55));
 
   for (let ly = 0; ly < h; ly++) {
     const gy = cy0 + ly;
@@ -725,21 +738,49 @@ function buildBandInkRoi(
         pb = Math.round(b * f + bgRgb.b * (1 - f));
       }
 
-      // Fast RGB pre-filter skips ~90% pure paper background pixels without calling Lab cbrt
-      if (
-        Math.abs(pr - bgRgb.r) + Math.abs(pg - bgRgb.g) + Math.abs(pb - bgRgb.b) <= 30
-      ) {
-        continue;
+      const pxLuma = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+      const lumaDelta = lightPaper
+        ? Math.max(0, bgLuma - pxLuma)
+        : Math.max(0, pxLuma - bgLuma);
+
+      let lumaInk = 0;
+      if (lumaDelta > 16) {
+        if (lumaDelta < growDelta) {
+          lumaInk = ((lumaDelta - 16) / (growDelta - 16)) * 0.16;
+        } else if (lumaDelta < seedDelta) {
+          lumaInk = 0.16 + ((lumaDelta - growDelta) / (seedDelta - growDelta)) * 0.14;
+        } else {
+          lumaInk = Math.min(
+            1,
+            0.3 + ((lumaDelta - seedDelta) / Math.max(1, fullDelta - seedDelta)) * 0.7,
+          );
+        }
       }
 
-      const [L, a, lb] = rgbBytesToLabTuple(pr, pg, pb);
-      const dL = lightPaper ? Math.max(0, bgLab.L - L) : Math.max(0, L - bgLab.L);
-      const dE = Math.hypot(L - bgLab.L, a - bgLab.a, lb - bgLab.b);
-      // Supports dark black/gray text AND chromatic blue/orange ticks (e.g. Dual-Y plots),
-      // while cleanly ignoring pale gridlines (L* > 84, dE < 16).
-      const contrast = Math.max(dL, dE * 0.62);
-      if (contrast > 14) {
-        ink[lRow + lx] = Math.min(1, (contrast - 14) / normDenom);
+      let chromaInk = 0;
+      // Only pay Lab cbrt cost for genuinely chromatic pixels where chroma could beat lumaInk
+      // (e.g. blue/orange dual-Y ticks); skips >95% of neutral black/gray text & paper pixels!
+      if (lumaInk < 0.88) {
+        const maxC = pr > pg ? (pr > pb ? pr : pb) : pg > pb ? pg : pb;
+        const minC = pr < pg ? (pr < pb ? pr : pb) : pg < pb ? pg : pb;
+        if (
+          maxC - minC >= 20 &&
+          Math.abs(pr - bgRgb.r) + Math.abs(pg - bgRgb.g) + Math.abs(pb - bgRgb.b) > 30
+        ) {
+          const [L, a, lb] = rgbBytesToLabTuple(pr, pg, pb);
+          const dL = lightPaper ? Math.max(0, bgLab.L - L) : Math.max(0, L - bgLab.L);
+          const dE = Math.hypot(L - bgLab.L, a - bgLab.a, lb - bgLab.b);
+          // Supports chromatic blue/orange ticks (e.g. Dual-Y plots) cleanly
+          const contrast = Math.max(dL, dE * 0.62);
+          if (contrast > 14) {
+            chromaInk = Math.min(1, (contrast - 14) / normDenom);
+          }
+        }
+      }
+
+      const bestInk = lumaInk > chromaInk ? lumaInk : chromaInk;
+      if (bestInk > 0) {
+        ink[lRow + lx] = bestInk;
       }
     }
   }
@@ -1079,16 +1120,51 @@ function splitTouchingBlobs(
 ): InkBlob[] {
   const out: InkBlob[] = [];
 
+  const isSubGlyphPiece = (b: InkBlob): boolean =>
+    (b.bw >= 2 && b.bh >= 2) ||
+    (b.bh === 1 && b.bw >= 3) ||
+    (b.bw === 1 && b.bh >= Math.max(5, medDigitH * 0.55));
+
+  const isPunctOrDigitPiece = (sb: InkBlob, parentBlob: InkBlob): {
+    ok: boolean;
+    isTall: boolean;
+  } => {
+    const isTall = sb.bh >= Math.max(5, medDigitH * 0.55);
+    if (isTall) return { ok: true, isTall: true };
+    const isBaseDot =
+      sb.bh >= 2 &&
+      sb.bh <= Math.max(4, medDigitH * 0.4) &&
+      sb.bw >= 2 &&
+      sb.bw <= Math.max(5, medDigitH * 0.45) &&
+      sb.maxY >= parentBlob.maxY - 2;
+    const isTopCaret =
+      sb.bh >= 2 &&
+      sb.bh <= Math.max(6, medDigitH * 0.62) &&
+      sb.bw >= 3 &&
+      sb.minY <= parentBlob.minY + 2 &&
+      sb.maxY <= parentBlob.minY + Math.max(6, medDigitH * 0.68);
+    const isMidMinus =
+      sb.bh >= 1 &&
+      sb.bh <= Math.max(3, medDigitH * 0.35) &&
+      sb.bw >= 3 &&
+      sb.bw / sb.bh >= 1.5;
+    return { ok: isBaseDot || isTopCaret || isMidMinus, isTall: false };
+  };
+
   const splitRecursive = (blob: InkBlob, depth: number): void => {
-    // Only split digit-height wide blobs (never flat minus signs or single square chars like 'e'/'+'!)
+    // Only split digit-height blobs (never flat minus signs or tiny punctuation!)
     const isDigitTall = blob.bh >= Math.max(5, medDigitH * 0.55);
-    if (!isDigitTall || blob.bw / blob.bh <= 1.06 || depth >= 3) {
+    const ratio = blob.bw / Math.max(1, blob.bh);
+    if (!isDigitTall || ratio <= 0.78 || depth >= 3) {
       out.push(blob);
       return;
     }
 
-    // Pass 1: probe slightly higher ink threshold WITHOUT mutating roi.labels unless split succeeds
-    for (const hiThresh of [0.48, 0.6]) {
+    // Pass 1: probe higher ink threshold WITHOUT mutating roi.labels unless split succeeds.
+    // For moderate aspect (0.78..1.06), ONLY accept clean horizontally-separated digit + punctuation
+    // splits (e.g. anti-aliased "3.", "0^", "0-" bridged by a 1px gray fringe!) so single digits never split.
+    const isModerateWidth = ratio <= 1.06;
+    for (const hiThresh of [0.38, 0.46, 0.56, 0.66]) {
       const probe = extractBlobsInSubWindow(
         roi,
         blob.minX,
@@ -1099,8 +1175,39 @@ function splitTouchingBlobs(
         nextIdRef,
         hiThresh,
         false,
-      ).filter((b) => b.bw >= 2 && b.bh >= 3);
-      if (probe.length >= 2 && probe.length <= 4) {
+      ).filter(isSubGlyphPiece);
+      if (probe.length >= 2 && probe.length <= 6) {
+        probe.sort((a, b) => a.minX - b.minX);
+        if (isModerateWidth) {
+          let disjointOk = true;
+          let hasDigit = false;
+          let allRecognizable = true;
+          for (let k = 0; k < probe.length; k++) {
+            const sb = probe[k]!;
+            const cls = isPunctOrDigitPiece(sb, blob);
+            if (cls.isTall) hasDigit = true;
+            if (!cls.ok) {
+              allRecognizable = false;
+              break;
+            }
+            if (k > 0) {
+              const prev = probe[k - 1]!;
+              if (sb.minX < prev.maxX - 1 || sb.cx - prev.cx < 2) {
+                disjointOk = false;
+                break;
+              }
+            }
+          }
+          if (!disjointOk || !hasDigit || !allRecognizable) continue;
+        } else {
+          // Wide multi-character blob: keep digits, dots, carets, and 1px-tall minus signs
+          const validWide = probe.every((sb) => {
+            if (sb.bh >= 3) return true;
+            return isPunctOrDigitPiece(sb, blob).ok;
+          });
+          if (!validWide) continue;
+        }
+
         const sub = extractBlobsInSubWindow(
           roi,
           blob.minX,
@@ -1111,11 +1218,16 @@ function splitTouchingBlobs(
           nextIdRef,
           hiThresh,
           true,
-        ).filter((b) => b.bw >= 2 && b.bh >= 3);
+        ).filter(isSubGlyphPiece);
         sub.sort((a, b) => a.minX - b.minX);
         for (const s of sub) splitRecursive(s, depth + 1);
         return;
       }
+    }
+
+    if (isModerateWidth) {
+      out.push(blob);
+      return;
     }
 
     // Pass 2: vertical ink-projection valley split
@@ -1243,6 +1355,83 @@ function extractBlobGrayscalePatch(
     }
   }
   return { patch, bw, bh };
+}
+
+/**
+ * Recover tiny anti-aliased 2x2 serif/Computer Modern decimal points sitting on the baseline
+ * between two digits inside a tick token when JPEG compression softened them below the main
+ * 0.30 blob seed threshold.
+ */
+function recoverFaintBaselineDots(
+  roi: BandInkRoi,
+  tokenBlobs: InkBlob[],
+  rowMedH: number,
+  nextIdRef: { id: number },
+): InkBlob[] {
+  if (tokenBlobs.length < 2) return tokenBlobs;
+  const sorted = tokenBlobs.slice().sort((a, b) => a.minX - b.minX);
+  const tall = sorted.filter((b) => b.bh >= Math.max(5, rowMedH * 0.55));
+  if (tall.length < 2) return sorted;
+
+  const baseBot = Math.round(medianNum(tall.map((b) => b.maxY), tall[0]!.maxY));
+  const dotMaxH = Math.max(4, Math.round(rowMedH * 0.38));
+  const out: InkBlob[] = [sorted[0]!];
+
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1]!;
+    const curr = sorted[i]!;
+    const gapX0 = prev.maxX + 1;
+    const gapX1 = curr.minX - 1;
+    const gapW = gapX1 - gapX0 + 1;
+
+    // Only inspect realistic inter-digit decimal gaps (3..10px) between two tall digits
+    if (
+      gapW >= 3 &&
+      gapW <= Math.max(10, Math.round(rowMedH * 0.85)) &&
+      prev.bh >= Math.max(5, rowMedH * 0.55) &&
+      curr.bh >= Math.max(5, rowMedH * 0.55)
+    ) {
+      const scanY0 = Math.max(roi.y0, baseBot - dotMaxH);
+      const scanY1 = Math.min(roi.y0 + roi.h - 1, baseBot + 1);
+      const faint = extractBlobsInSubWindow(
+        roi,
+        gapX0,
+        scanY0,
+        gapX1,
+        scanY1,
+        0.18,
+        nextIdRef,
+        0.12,
+        true,
+      ).filter(
+        (b) =>
+          b.pixelCount >= 2 &&
+          b.bw <= Math.max(4, Math.round(rowMedH * 0.38)) &&
+          b.bh <= dotMaxH &&
+          b.maxY >= baseBot - Math.max(2, Math.round(rowMedH * 0.22)),
+      );
+
+      if (faint.length === 1) {
+        const dot = faint[0]!;
+        // Confirm peak ink is clearly above paper noise (>= 0.20)
+        let peak = 0;
+        for (let gy = dot.minY; gy <= dot.maxY; gy++) {
+          const rowOff = (gy - roi.y0) * roi.w;
+          for (let gx = dot.minX; gx <= dot.maxX; gx++) {
+            const v = roi.ink[rowOff + (gx - roi.x0)]!;
+            if (v > peak) peak = v;
+          }
+        }
+        if (peak >= 0.2) {
+          out.push(dot);
+        }
+      }
+    }
+
+    out.push(curr);
+  }
+
+  return out;
 }
 
 function medianNum(vals: number[], fallback: number): number {
@@ -2081,7 +2270,8 @@ function readXAxisTicks(
 
   // Step 3: Parse each tick token & anchor to spine tick notch (or token center)
   const observations: TickObservation[] = [];
-  for (const tok of tokens) {
+  for (const rawTok of tokens) {
+    const tok = recoverFaintBaselineDots(roi, rawTok, medH, nextIdRef);
     const { candidates } = parseTickTokenBlobs(roi, tok, medH);
     if (candidates.length === 0) continue;
 
@@ -2135,7 +2325,7 @@ function readYAxisTicks(
   const y2 = y1 + ph;
 
   const scaleF = Math.max(1, Math.min(2.5, Math.max(pw, ph) / 650));
-  const bandW = Math.max(88, Math.min(260, Math.round(pw * 0.2)));
+  const bandW = Math.max(105, Math.min(260, Math.round(pw * 0.24)));
   const padYTop = Math.max(18, Math.round(ph * 0.05));
   // Keep bottom padding tight so X-axis tick labels below y2 NEVER enter Y-band!
   const padYBot = Math.min(Math.round(10 * scaleF), Math.max(7, Math.round(ph * 0.025)));
@@ -2330,7 +2520,8 @@ function readYAxisTicks(
   const observations: TickObservation[] = [];
   for (const rt of rowTokens) {
     if (Math.abs(rt.rightX - medRightX) > maxRightOffset) continue;
-    const { candidates, baseCenterY } = parseTickTokenBlobs(roi, rt.blobs, medH);
+    const tokBlobs = recoverFaintBaselineDots(roi, rt.blobs, medH, nextIdRef);
+    const { candidates, baseCenterY } = parseTickTokenBlobs(roi, tokBlobs, medH);
     if (candidates.length === 0) continue;
 
     let bestNotch = baseCenterY;
@@ -2403,7 +2594,50 @@ export function autoCalibrateWithOcrSync(
     };
   }
 
-  const { xFit, yFit, summary } = ocrAxisTicksSync(rgba, width, height, plotBox);
+  const ocrRes = ocrAxisTicksSync(rgba, width, height, plotBox);
+  let xFit = ocrRes.xFit;
+  const yFit = ocrRes.yFit;
+
+  // Stacked multi-panel shared X-axis inheritance:
+  // When the active panel has no X-ticks directly below its bottom spine (e.g. top panel of a
+  // vertically stacked 2-panel figure where X-ticks appear only under the bottom panel),
+  // inherit X calibration from a vertically aligned sibling panel and project onto active.y2!
+  if (xFit === null && panels.length > 1) {
+    const activeX1 = plotBox.rect.x;
+    const activeX2 = plotBox.rect.x + plotBox.rect.width;
+    const activeY1 = plotBox.rect.y;
+    const activeY2 = plotBox.rect.y + plotBox.rect.height;
+
+    const alignedPeers = panels
+      .filter((p) => {
+        if (p === plotBox) return false;
+        const px1 = p.rect.x;
+        const px2 = p.rect.x + p.rect.width;
+        return Math.abs(px1 - activeX1) <= 12 && Math.abs(px2 - activeX2) <= 12;
+      })
+      .sort((a, b) => {
+        // Prefer panels below active (bottom-most first), then panels above active
+        const aBelow = a.rect.y > activeY1 ? 0 : 1;
+        const bBelow = b.rect.y > activeY1 ? 0 : 1;
+        if (aBelow !== bBelow) return aBelow - bBelow;
+        return b.rect.y - a.rect.y;
+      });
+
+    for (const peer of alignedPeers) {
+      const peerX = readXAxisTicks(rgba, width, height, peer);
+      if (peerX) {
+        xFit = {
+          ...peerX,
+          p1: { px: peerX.p1.px, py: activeY2 },
+          p2: { px: peerX.p2.px, py: activeY2 },
+          ticks: peerX.ticks.map((t) => ({ ...t, py: activeY2 })),
+        };
+        break;
+      }
+    }
+  }
+
+  const summary = buildAutoCalibrateSummary(plotBox, xFit, yFit);
   return {
     plotBox,
     panels,

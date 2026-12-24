@@ -19,12 +19,54 @@ import type {
   InkCheckReport,
 } from '../../types/worker.ts';
 import {
+  classifyCompiledPixel,
   compileColorFilter,
+  computeRgbaFingerprint,
   estimateBackgroundRgb,
-  matchesCompiledFilter,
-  rgbBytesToLabTuple,
+  rgbBytesToLabInto,
   rgbToLab,
 } from './colorSpace.ts';
+
+const _gridLabA = new Float64Array(3);
+const _gridLabB = new Float64Array(3);
+const _gridLabP = new Float64Array(3);
+
+const plotBoxCache = new WeakMap<
+  ArrayBufferLike,
+  Map<string, { fp: number; result: DetectedPlotBox | null }>
+>();
+
+const expandSpineCache = new WeakMap<
+  ArrayBufferLike,
+  Map<string, { fp: number; result: RectPx }>
+>();
+
+const legendBoxCache = new WeakMap<
+  ArrayBufferLike,
+  Map<string, { fp: number; result: RectPx[] }>
+>();
+
+function clonePlotBox(box: DetectedPlotBox | null): DetectedPlotBox | null {
+  if (!box) return null;
+  return {
+    rect: { ...box.rect },
+    confidence: box.confidence,
+    proposedPins: {
+      x1: { ...box.proposedPins.x1 },
+      x2: { ...box.proposedPins.x2 },
+      y1: { ...box.proposedPins.y1 },
+      y2: { ...box.proposedPins.y2 },
+    },
+  };
+}
+
+function setBoundedMap<V>(map: Map<string, V>, key: string, val: V, maxSize = 16): void {
+  if (map.size >= maxSize && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
 
 function computeGrayscale(
   rgba: Uint8ClampedArray,
@@ -87,6 +129,14 @@ export function detectPlotBoxSync(
   height: number,
 ): DetectedPlotBox | null {
   if (width < 24 || height < 24) return null;
+
+  const fp = computeRgbaFingerprint(rgba, width, height);
+  const cacheKey = `${width}x${height}@${rgba.byteOffset}`;
+  let bufMap = plotBoxCache.get(rgba.buffer);
+  const cached = bufMap?.get(cacheKey);
+  if (cached && cached.fp === fp) {
+    return clonePlotBox(cached.result);
+  }
 
   const stride = Math.max(1, Math.floor(Math.max(width, height) / 900));
   const { gray, sw, sh } = computeGrayscale(rgba, width, height, stride);
@@ -339,7 +389,14 @@ export function detectPlotBoxSync(
     }
   }
 
-  if (!bestBox || bestBox.score < 0.5) return null;
+  if (!bestBox || bestBox.score < 0.5) {
+    if (!bufMap) {
+      bufMap = new Map();
+      plotBoxCache.set(rgba.buffer, bufMap);
+    }
+    setBoundedMap(bufMap, cacheKey, { fp, result: null }, 8);
+    return null;
+  }
 
   const refL = refineSpineX(bestBox.left, bestBox.top, bestBox.bottom);
   const refR = refineSpineX(bestBox.right, bestBox.top, bestBox.bottom);
@@ -351,7 +408,7 @@ export function detectPlotBoxSync(
   const topPx = refT * stride + 0.5 * stride;
   const bottomPx = refB * stride + 0.5 * stride;
 
-  return {
+  const result: DetectedPlotBox = {
     rect: {
       x: leftPx,
       y: topPx,
@@ -366,6 +423,12 @@ export function detectPlotBoxSync(
       y2: { px: leftPx, py: topPx },
     },
   };
+  if (!bufMap) {
+    bufMap = new Map();
+    plotBoxCache.set(rgba.buffer, bufMap);
+  }
+  setBoundedMap(bufMap, cacheKey, { fp, result }, 8);
+  return clonePlotBox(result);
 }
 
 interface LegendSeg1D {
@@ -451,6 +514,14 @@ export function expandToEnclosingSpineBox(
   const bh = by1 - by0;
   if (bw < 40 || bh < 35) return box;
 
+  const fp = computeRgbaFingerprint(rgba, width, height);
+  const cacheKey = `${width}x${height}@${rgba.byteOffset}|${bx0},${by0},${bx1},${by1}`;
+  let bufMap = expandSpineCache.get(rgba.buffer);
+  const cached = bufMap?.get(cacheKey);
+  if (cached && cached.fp === fp) {
+    return { ...cached.result };
+  }
+
   // Estimate dominant background luminance inside box
   const hist = new Uint32Array(256);
   const stepX = Math.max(2, Math.floor(bw / 48));
@@ -479,9 +550,12 @@ export function expandToEnclosingSpineBox(
     bgLuma >= 120 ? Math.min(32, Math.max(22, Math.round(bgLuma * 0.14))) : 26;
 
   const lumaAt = (x: number, y: number): number => {
-    const off = (y * width + x) * 4;
+    const off = (y * width + x) << 2;
     return (77 * rgba[off]! + 150 * rgba[off + 1]! + 29 * rgba[off + 2]!) >> 8;
   };
+
+  const occThresh = 0.62;
+  const contrastScratch = new Int32Array(256);
 
   // Sample vertical spine occupancy AND median darkness contrast along [yStart..yEnd] at column x
   const vSampleStep = Math.max(1, Math.floor(bh / 96));
@@ -492,32 +566,41 @@ export function expandToEnclosingSpineBox(
   ): { occ: number; medContrast: number } => {
     if (x < 1 || x >= width - 1 || yEnd <= yStart) return { occ: 0, medContrast: 0 };
     let total = 0;
-    const hitContrasts: number[] = [];
-    const xl = Math.max(0, x - 2);
-    const xr = Math.min(width - 1, x + 2);
+    let hitCount = 0;
+    const xl = x >= 2 ? x - 2 : 0;
+    const xr = x + 2 < width ? x + 2 : width - 1;
     for (let y = yStart; y <= yEnd; y += vSampleStep) {
       total++;
       let bestC = 0;
+      const gL = lumaAt(xl, y);
+      const gR = lumaAt(xr, y);
       for (let dx = -1; dx <= 1; dx++) {
         const cx = x + dx;
         if (cx < 0 || cx >= width) continue;
         const g = lumaAt(cx, y);
-        const c = Math.abs(g - bgLuma);
-        if (c >= spineContrast) {
-          const dL = Math.abs(g - lumaAt(xl, y));
-          const dR = Math.abs(g - lumaAt(xr, y));
-          if ((dL >= edgeDelta || dR >= edgeDelta) && c > bestC) {
+        const c = g >= bgLuma ? g - bgLuma : bgLuma - g;
+        if (c >= spineContrast && c > bestC) {
+          const dL = g >= gL ? g - gL : gL - g;
+          const dR = g >= gR ? g - gR : gR - g;
+          if (dL >= edgeDelta || dR >= edgeDelta) {
             bestC = c;
           }
         }
       }
-      if (bestC > 0) hitContrasts.push(bestC);
+      if (bestC > 0) {
+        if (hitCount < 256) contrastScratch[hitCount] = bestC;
+        hitCount++;
+      }
     }
-    if (total === 0 || hitContrasts.length === 0) return { occ: 0, medContrast: 0 };
-    hitContrasts.sort((a, b) => a - b);
+    if (total === 0 || hitCount === 0) return { occ: 0, medContrast: 0 };
+    const occ = hitCount / total;
+    if (occ < occThresh) return { occ, medContrast: 0 };
+    const nSort = hitCount < 256 ? hitCount : 256;
+    const sub = contrastScratch.subarray(0, nSort);
+    sub.sort();
     return {
-      occ: hitContrasts.length / total,
-      medContrast: hitContrasts[hitContrasts.length >> 1]!,
+      occ,
+      medContrast: sub[nSort >> 1]!,
     };
   };
 
@@ -530,38 +613,46 @@ export function expandToEnclosingSpineBox(
   ): { occ: number; medContrast: number } => {
     if (y < 1 || y >= height - 1 || xEnd <= xStart) return { occ: 0, medContrast: 0 };
     let total = 0;
-    const hitContrasts: number[] = [];
-    const yu = Math.max(0, y - 2);
-    const yd = Math.min(height - 1, y + 2);
+    let hitCount = 0;
+    const yu = y >= 2 ? y - 2 : 0;
+    const yd = y + 2 < height ? y + 2 : height - 1;
     for (let x = xStart; x <= xEnd; x += hSampleStep) {
       total++;
       let bestC = 0;
+      const gU = lumaAt(x, yu);
+      const gD = lumaAt(x, yd);
       for (let dy = -1; dy <= 1; dy++) {
         const cy = y + dy;
         if (cy < 0 || cy >= height) continue;
         const g = lumaAt(x, cy);
-        const c = Math.abs(g - bgLuma);
-        if (c >= spineContrast) {
-          const dU = Math.abs(g - lumaAt(x, yu));
-          const dD = Math.abs(g - lumaAt(x, yd));
-          if ((dU >= edgeDelta || dD >= edgeDelta) && c > bestC) {
+        const c = g >= bgLuma ? g - bgLuma : bgLuma - g;
+        if (c >= spineContrast && c > bestC) {
+          const dU = g >= gU ? g - gU : gU - g;
+          const dD = g >= gD ? g - gD : gD - g;
+          if (dU >= edgeDelta || dD >= edgeDelta) {
             bestC = c;
           }
         }
       }
-      if (bestC > 0) hitContrasts.push(bestC);
+      if (bestC > 0) {
+        if (hitCount < 256) contrastScratch[hitCount] = bestC;
+        hitCount++;
+      }
     }
-    if (total === 0 || hitContrasts.length === 0) return { occ: 0, medContrast: 0 };
-    hitContrasts.sort((a, b) => a - b);
+    if (total === 0 || hitCount === 0) return { occ: 0, medContrast: 0 };
+    const occ = hitCount / total;
+    if (occ < occThresh) return { occ, medContrast: 0 };
+    const nSort = hitCount < 256 ? hitCount : 256;
+    const sub = contrastScratch.subarray(0, nSort);
+    sub.sort();
     return {
-      occ: hitContrasts.length / total,
-      medContrast: hitContrasts[hitContrasts.length >> 1]!,
+      occ,
+      medContrast: sub[nSort >> 1]!,
     };
   };
 
   const maxPadX = Math.min(140, Math.max(24, Math.round(bw * 0.24)));
   const maxPadY = Math.min(140, Math.max(24, Math.round(bh * 0.28)));
-  const occThresh = 0.62;
 
   // Measure the darkest genuine outer spine contrast across the 4 margin search bands so
   // fainter gray interior gridlines passing right through X1/X2/Y1/Y2 never masquerade as spines
@@ -718,12 +809,18 @@ export function expandToEnclosingSpineBox(
     if (tipX - bx1 >= 4) outR = tipX;
   }
 
-  return {
+  const result: RectPx = {
     x: outL,
     y: outT,
     width: Math.max(1, outR - outL),
     height: Math.max(1, outB - outT),
   };
+  if (!bufMap) {
+    bufMap = new Map();
+    expandSpineCache.set(rgba.buffer, bufMap);
+  }
+  setBoundedMap(bufMap, cacheKey, { fp, result }, 16);
+  return { ...result };
 }
 
 /**
@@ -741,12 +838,29 @@ export function detectLegendBoxesSync(
   if (width < 40 || height < 40) return [];
   if (plotBox.width < 70 || plotBox.height < 55) return [];
 
+  const fp = computeRgbaFingerprint(rgba, width, height);
+  const cacheKey = `${width}x${height}@${rgba.byteOffset}|${Math.round(plotBox.x)},${Math.round(plotBox.y)},${Math.round(plotBox.width)},${Math.round(plotBox.height)}`;
+  let bufMap = legendBoxCache.get(rgba.buffer);
+  const cached = bufMap?.get(cacheKey);
+  if (cached && cached.fp === fp) {
+    return cached.result.map((r) => ({ ...r }));
+  }
+
+  const saveLegendCache = (res: RectPx[]): RectPx[] => {
+    if (!bufMap) {
+      bufMap = new Map();
+      legendBoxCache.set(rgba.buffer, bufMap);
+    }
+    setBoundedMap(bufMap, cacheKey, { fp, result: res }, 16);
+    return res.map((r) => ({ ...r }));
+  };
+
   // Snap outward to the enclosing outer panel spines if `plotBox` came from interior tick pins
   // (e.g. OCR-calibrated plots with 5% Matplotlib axis margins) or a pre-inset panel polygon.
   const effectiveBox = expandToEnclosingSpineBox(rgba, width, height, plotBox);
   const pw = effectiveBox.width;
   const ph = effectiveBox.height;
-  if (pw < 70 || ph < 55) return [];
+  if (pw < 70 || ph < 55) return saveLegendCache([]);
 
   // Strictly inset >= 4px from all 4 outer plot spines
   const inset = 4;
@@ -807,6 +921,8 @@ export function detectLegendBoxesSync(
   // Includes neutral-gray Matplotlib default legend border (#CCCCCC on white/light-gray paper)
   const edgeH = new Uint8Array(roiW * roiH);
   const edgeV = new Uint8Array(roiW * roiH);
+  const rowCountH = new Uint16Array(roiH);
+  const colCountV = new Uint16Array(roiW);
   const contrastThresh = 22;
   const gradThresh = 16;
 
@@ -816,50 +932,114 @@ export function detectLegendBoxesSync(
     const rRow = ry * roiW;
     const up1 = (ly - 1) * gw;
     const dn1 = (ly + 1) * gw;
-    const up2 = Math.max(0, ly - 2) * gw;
-    const dn2 = Math.min(gh - 1, ly + 2) * gw;
-    const up3 = Math.max(0, ly - 3) * gw;
-    const dn3 = Math.min(gh - 1, ly + 3) * gw;
+    const up2 = (ly >= 2 ? ly - 2 : 0) * gw;
+    const dn2 = (ly + 2 < gh ? ly + 2 : gh - 1) * gw;
+    const up3 = (ly >= 3 ? ly - 3 : 0) * gw;
+    const dn3 = (ly + 3 < gh ? ly + 3 : gh - 1) * gw;
+    let rCntH = 0;
 
     for (let rx = 0; rx < roiW; rx++) {
       const lx = x0 + rx - gx0;
       const g = gray[lRow + lx]!;
+      const bgDiff = g >= bgLuma ? g - bgLuma : bgLuma - g;
+
+      // Fast path for flat paper background (>92% of plot interior!):
+      // Only the third clause (dUp >= 24 && dDn >= 24) / (dLt >= 24 && dRt >= 24) can ever fire!
+      if (bgDiff < 13) {
+        const gU1 = gray[up1 + lx]!;
+        const gU2 = gray[up2 + lx]!;
+        const aU1 = g >= gU1 ? g - gU1 : gU1 - g;
+        const aU2 = g >= gU2 ? g - gU2 : gU2 - g;
+        if (aU1 >= 24 || aU2 >= 24) {
+          const gD1 = gray[dn1 + lx]!;
+          const gD2 = gray[dn2 + lx]!;
+          const aD1 = g >= gD1 ? g - gD1 : gD1 - g;
+          const aD2 = g >= gD2 ? g - gD2 : gD2 - g;
+          if (aD1 >= 24 || aD2 >= 24) {
+            edgeH[rRow + rx] = 1;
+            rCntH++;
+          }
+        }
+
+        const lxM1 = lx > 0 ? lx - 1 : 0;
+        const lxM2 = lx >= 2 ? lx - 2 : 0;
+        const gL1 = gray[lRow + lxM1]!;
+        const gL2 = gray[lRow + lxM2]!;
+        const aL1 = g >= gL1 ? g - gL1 : gL1 - g;
+        const aL2 = g >= gL2 ? g - gL2 : gL2 - g;
+        if (aL1 >= 24 || aL2 >= 24) {
+          const lxP1 = lx + 1 < gw ? lx + 1 : gw - 1;
+          const lxP2 = lx + 2 < gw ? lx + 2 : gw - 1;
+          const gR1 = gray[lRow + lxP1]!;
+          const gR2 = gray[lRow + lxP2]!;
+          const aR1 = g >= gR1 ? g - gR1 : gR1 - g;
+          const aR2 = g >= gR2 ? g - gR2 : gR2 - g;
+          if (aR1 >= 24 || aR2 >= 24) {
+            edgeV[rRow + rx] = 1;
+            colCountV[rx] = colCountV[rx]! + 1;
+          }
+        }
+        continue;
+      }
+
       const ch = chroma[lRow + lx]!;
-      const bgDiff = Math.abs(g - bgLuma);
       const isNeutral = ch <= 24;
 
       // Horizontal border edge (thin 1-3px dark/gray border OR Matplotlib #CCCCCC semi-opaque edge)
-      const dUp = Math.max(Math.abs(g - gray[up1 + lx]!), Math.abs(g - gray[up2 + lx]!));
-      const dDn = Math.max(Math.abs(g - gray[dn1 + lx]!), Math.abs(g - gray[dn2 + lx]!));
-      const dUp3 = Math.abs(g - gray[up3 + lx]!);
-      const dDn3 = Math.abs(g - gray[dn3 + lx]!);
+      const gU1 = gray[up1 + lx]!;
+      const gU2 = gray[up2 + lx]!;
+      const gD1 = gray[dn1 + lx]!;
+      const gD2 = gray[dn2 + lx]!;
+      const aU1 = g >= gU1 ? g - gU1 : gU1 - g;
+      const aU2 = g >= gU2 ? g - gU2 : gU2 - g;
+      const dUp = aU1 > aU2 ? aU1 : aU2;
+      const aD1 = g >= gD1 ? g - gD1 : gD1 - g;
+      const aD2 = g >= gD2 ? g - gD2 : gD2 - g;
+      const dDn = aD1 > aD2 ? aD1 : aD2;
+      const gU3 = gray[up3 + lx]!;
+      const gD3 = gray[dn3 + lx]!;
+      const dUp3 = g >= gU3 ? g - gU3 : gU3 - g;
+      const dDn3 = g >= gD3 ? g - gD3 : gD3 - g;
       if (
         (bgDiff >= contrastThresh && (dUp >= gradThresh || dDn >= gradThresh) && (dUp3 >= 14 || dDn3 >= 14)) ||
-        (isNeutral && bgDiff >= 13 && (dUp >= 10 || dDn >= 10) && (dUp3 >= 9 || dDn3 >= 9)) ||
+        (isNeutral && (dUp >= 10 || dDn >= 10) && (dUp3 >= 9 || dDn3 >= 9)) ||
         (dUp >= 24 && dDn >= 24)
       ) {
         edgeH[rRow + rx] = 1;
+        rCntH++;
       }
 
       // Vertical border edge
-      const lxM1 = Math.max(0, lx - 1);
-      const lxP1 = Math.min(gw - 1, lx + 1);
-      const lxM2 = Math.max(0, lx - 2);
-      const lxP2 = Math.min(gw - 1, lx + 2);
-      const lxM3 = Math.max(0, lx - 3);
-      const lxP3 = Math.min(gw - 1, lx + 3);
-      const dLt = Math.max(Math.abs(g - gray[lRow + lxM1]!), Math.abs(g - gray[lRow + lxM2]!));
-      const dRt = Math.max(Math.abs(g - gray[lRow + lxP1]!), Math.abs(g - gray[lRow + lxP2]!));
-      const dLt3 = Math.abs(g - gray[lRow + lxM3]!);
-      const dRt3 = Math.abs(g - gray[lRow + lxP3]!);
+      const lxM1 = lx > 0 ? lx - 1 : 0;
+      const lxP1 = lx + 1 < gw ? lx + 1 : gw - 1;
+      const lxM2 = lx >= 2 ? lx - 2 : 0;
+      const lxP2 = lx + 2 < gw ? lx + 2 : gw - 1;
+      const lxM3 = lx >= 3 ? lx - 3 : 0;
+      const lxP3 = lx + 3 < gw ? lx + 3 : gw - 1;
+      const gL1 = gray[lRow + lxM1]!;
+      const gL2 = gray[lRow + lxM2]!;
+      const gR1 = gray[lRow + lxP1]!;
+      const gR2 = gray[lRow + lxP2]!;
+      const aL1 = g >= gL1 ? g - gL1 : gL1 - g;
+      const aL2 = g >= gL2 ? g - gL2 : gL2 - g;
+      const dLt = aL1 > aL2 ? aL1 : aL2;
+      const aR1 = g >= gR1 ? g - gR1 : gR1 - g;
+      const aR2 = g >= gR2 ? g - gR2 : gR2 - g;
+      const dRt = aR1 > aR2 ? aR1 : aR2;
+      const gL3 = gray[lRow + lxM3]!;
+      const gR3 = gray[lRow + lxP3]!;
+      const dLt3 = g >= gL3 ? g - gL3 : gL3 - g;
+      const dRt3 = g >= gR3 ? g - gR3 : gR3 - g;
       if (
         (bgDiff >= contrastThresh && (dLt >= gradThresh || dRt >= gradThresh) && (dLt3 >= 14 || dRt3 >= 14)) ||
-        (isNeutral && bgDiff >= 13 && (dLt >= 10 || dRt >= 10) && (dLt3 >= 9 || dRt3 >= 9)) ||
+        (isNeutral && (dLt >= 10 || dRt >= 10) && (dLt3 >= 9 || dRt3 >= 9)) ||
         (dLt >= 24 && dRt >= 24)
       ) {
         edgeV[rRow + rx] = 1;
+        colCountV[rx] = colCountV[rx]! + 1;
       }
     }
+    rowCountH[ry] = rCntH;
   }
 
   const minLegW = Math.max(24, Math.round(pw * 0.15));
@@ -872,9 +1052,10 @@ export function detectLegendBoxesSync(
   const minSegH = Math.max(14, Math.round(minLegH * 0.65));
   const maxSegH = Math.round(ph * 0.65);
 
-  // Extract contiguous horizontal runs (allowing <= 4px gaps for crossing curves or tick artifacts)
+  // Extract contiguous horizontal runs (skip rows with fewer than minSegW active pixels!)
   const rawH: LegendSeg1D[] = [];
   for (let ry = 0; ry < roiH; ry++) {
+    if (rowCountH[ry]! < minSegW) continue;
     const row = ry * roiW;
     let rx = 0;
     while (rx < roiW) {
@@ -903,9 +1084,10 @@ export function detectLegendBoxesSync(
     }
   }
 
-  // Extract contiguous vertical runs
+  // Extract contiguous vertical runs (skip columns with fewer than minSegH active pixels!)
   const rawV: LegendSeg1D[] = [];
   for (let rx = 0; rx < roiW; rx++) {
+    if (colCountV[rx]! < minSegH) continue;
     let ry = 0;
     while (ry < roiH) {
       if (edgeV[ry * roiW + rx] === 0) {
@@ -942,7 +1124,7 @@ export function detectLegendBoxesSync(
     .sort((a, b) => b.end - b.start - (a.end - a.start))
     .slice(0, 28);
 
-  if (hSegs.length === 0 || vSegs.length === 0) return [];
+  if (hSegs.length === 0 || vSegs.length === 0) return saveLegendCache([]);
 
   const horizOcc = (ry: number, rx0: number, rx1: number): number => {
     if (rx1 <= rx0 || ry < 0 || ry >= roiH) return 0;
@@ -1065,7 +1247,7 @@ export function detectLegendBoxesSync(
     }
   }
 
-  if (candMap.size === 0) return [];
+  if (candMap.size === 0) return saveLegendCache([]);
 
   // Validate border continuity (>= 65% on at least 3 sides) & interior legend-like text structure
   interface ValidLegend {
@@ -1340,7 +1522,7 @@ export function detectLegendBoxesSync(
     });
   }
 
-  if (valid.length === 0) return [];
+  if (valid.length === 0) return saveLegendCache([]);
 
   // Deduplicate overlapping boxes (keep highest-scoring clean enclosing legend frame)
   valid.sort((a, b) => b.score - a.score);
@@ -1363,7 +1545,7 @@ export function detectLegendBoxesSync(
     }
   }
 
-  return kept;
+  return saveLegendCache(kept);
 }
 
 /** Estimate periodic spacing via 1D RANSAC / pairwise gap voting */
@@ -1465,14 +1647,20 @@ export function removeGridSync(
     };
   }
 
-  // Precompute per-pixel Delta-E from background inside ROI
+  // Precompute per-pixel Delta-E from background inside ROI (zero-alloc scalar Lab)
   const bgDist = new Float32Array(width * height);
+  const bgL = bgLab.L;
+  const bgA = bgLab.a;
+  const bgB = bgLab.b;
   for (let y = Math.max(0, roiY0 - 3); y <= Math.min(height - 1, roiY1 + 3); y++) {
     const row = y * width;
     for (let x = Math.max(0, roiX0 - 3); x <= Math.min(width - 1, roiX1 + 3); x++) {
       const off = (row + x) * 4;
-      const [L, a, b] = rgbBytesToLabTuple(rgba[off]!, rgba[off + 1]!, rgba[off + 2]!);
-      bgDist[row + x] = Math.hypot(L - bgLab.L, a - bgLab.a, b - bgLab.b);
+      rgbBytesToLabInto(rgba[off]!, rgba[off + 1]!, rgba[off + 2]!, _gridLabP, 0);
+      const dL = _gridLabP[0]! - bgL;
+      const da = _gridLabP[1]! - bgA;
+      const db = _gridLabP[2]! - bgB;
+      bgDist[row + x] = Math.sqrt(dL * dL + da * da + db * db);
     }
   }
 
@@ -1724,7 +1912,10 @@ export function removeGridSync(
       const pr = rgba[off]!;
       const pg = rgba[off + 1]!;
       const pb = rgba[off + 2]!;
-      const [pL, pA, pB] = rgbBytesToLabTuple(pr, pg, pb);
+      rgbBytesToLabInto(pr, pg, pb, _gridLabP, 0);
+      const pL = _gridLabP[0]!;
+      const pA = _gridLabP[1]!;
+      const pB = _gridLabP[2]!;
       const distToGrid = Math.hypot(pL - gridLab.L, pA - gridLab.a, pB - gridLab.b);
 
       // Select orthogonal flanking neighbor coordinates (or diagonal at H+V intersections)
@@ -1766,8 +1957,14 @@ export function removeGridSync(
       }
 
       // Case 2: Both flanks are strong curve ink of similar color -> curve crosses grid!
-      const [aL, aA, aB] = rgbBytesToLabTuple(rgba[offA]!, rgba[offA + 1]!, rgba[offA + 2]!);
-      const [bL, bA, bB] = rgbBytesToLabTuple(rgba[offB]!, rgba[offB + 1]!, rgba[offB + 2]!);
+      rgbBytesToLabInto(rgba[offA]!, rgba[offA + 1]!, rgba[offA + 2]!, _gridLabA, 0);
+      rgbBytesToLabInto(rgba[offB]!, rgba[offB + 1]!, rgba[offB + 2]!, _gridLabB, 0);
+      const aL = _gridLabA[0]!;
+      const aA = _gridLabA[1]!;
+      const aB = _gridLabA[2]!;
+      const bL = _gridLabB[0]!;
+      const bA = _gridLabB[1]!;
+      const bB = _gridLabB[2]!;
       const flankDiff = Math.hypot(aL - bL, aA - bA, aB - bB);
       if (deA >= 12 && deB >= 12 && flankDiff < 25) {
         // If current pixel is closer to grid color than curve color, restore curve color smoothly
@@ -1844,21 +2041,22 @@ export function runInkCheckSync(
 
   const fgMask = new Uint8Array(total);
   let totalInk = 0;
+  const binDec = compiled._binDecision;
 
   for (let y = y0; y <= y1; y++) {
     const row = y * width;
     for (let x = x0; x <= x1; x++) {
       const idx = row + x;
       const off = idx * 4;
-      if (
-        matchesCompiledFilter(
-          rgba[off]!,
-          rgba[off + 1]!,
-          rgba[off + 2]!,
-          rgba[off + 3]!,
-          compiled,
-        ).match
-      ) {
+      const r = rgba[off]!;
+      const g = rgba[off + 1]!;
+      const b = rgba[off + 2]!;
+      const a = rgba[off + 3]!;
+      if (a === 255) {
+        const bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        if (binDec[bin] === 1) continue;
+      }
+      if (classifyCompiledPixel(r, g, b, a, compiled) >= 0) {
         fgMask[idx] = 1;
         totalInk++;
       }

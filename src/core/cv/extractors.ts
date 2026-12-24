@@ -17,10 +17,11 @@ import type { ExtractedCandidatePoint } from '../../types/worker.ts';
 import { projectDataToPixel, projectPixelToData } from './axisProjection.ts';
 import { detectLegendBoxesSync, expandToEnclosingSpineBox } from './autoAxesAndGrid.ts';
 import {
+  classifyCompiledPixel,
   compileColorFilter,
+  computeRgbaFingerprint,
   estimateBackgroundRgb,
-  matchesCompiledFilter,
-  rgbBytesToLabTuple,
+  rgbBytesToLabInto,
   rgbToLab,
 } from './colorSpace.ts';
 import {
@@ -38,6 +39,73 @@ interface SegmentedField {
   distances: Float32Array;
   matchedPixelCount: number;
   roiClipMask: Uint8Array | null;
+  fgMinX: number;
+  fgMaxX: number;
+  fgMinY: number;
+  fgMaxY: number;
+  scanX0: number;
+  scanX1: number;
+  scanY0: number;
+  scanY1: number;
+}
+
+interface CachedPlotMaskEntry {
+  fp: number;
+  mask: Uint8Array;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  isSimpleRect: boolean;
+}
+
+const plotMaskCache = new WeakMap<ArrayBufferLike, Map<string, CachedPlotMaskEntry>>();
+
+// Module-level pooled scratch buffers for `segmentForeground` & `extractBlobMarkers`
+// Eliminates ~12-15MB typed-array allocation + page-zeroing on every slider drag!
+let _segPoolSize = 0;
+let _segFgMask = new Uint8Array(0);
+let _segWeights = new Float32Array(0);
+let _segDistances = new Float32Array(0);
+let _segDirtyStart = 0;
+let _segDirtyEnd = 0;
+
+let _blobPoolSize = 0;
+let _blobVisited = new Uint8Array(0);
+let _blobCompState = new Uint8Array(0);
+let _blobDilatedFlag = new Uint8Array(0);
+let _blobQueue = new Int32Array(0);
+
+const _extLabScratchA = new Float64Array(3);
+const _extLabScratchB = new Float64Array(3);
+const IS_LITTLE_ENDIAN =
+  new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4;
+
+function ensureSegPool(total: number): void {
+  if (total > _segPoolSize) {
+    _segPoolSize = total;
+    _segFgMask = new Uint8Array(total);
+    _segWeights = new Float32Array(total);
+    _segDistances = new Float32Array(total);
+    _segDirtyStart = 0;
+    _segDirtyEnd = 0;
+  } else if (_segDirtyEnd > _segDirtyStart) {
+    const end = Math.min(_segDirtyEnd, _segPoolSize);
+    _segFgMask.fill(0, _segDirtyStart, end);
+    _segWeights.fill(0, _segDirtyStart, end);
+    _segDirtyStart = 0;
+    _segDirtyEnd = 0;
+  }
+}
+
+function ensureBlobPool(total: number): void {
+  if (total > _blobPoolSize) {
+    _blobPoolSize = total;
+    _blobVisited = new Uint8Array(total);
+    _blobCompState = new Uint8Array(total);
+    _blobDilatedFlag = new Uint8Array(total);
+    _blobQueue = new Int32Array(total);
+  }
 }
 
 /** Build foreground binary mask + continuous color confidence weights with ROI & plot-box clipping */
@@ -50,114 +118,184 @@ function segmentForeground(
   plotBoxPolygon?: PixelPoint[],
 ): SegmentedField {
   const total = width * height;
-  const fgMask = new Uint8Array(total);
-  const weights = new Float32Array(total);
-  const distances = new Float32Array(total);
+  ensureSegPool(total);
+  const fgMask = _segFgMask;
+  const weights = _segWeights;
+  const distances = _segDistances;
 
   const hasUserMask = hasActiveMaskPixels(userMask) && userMask!.length === total;
 
-  let plotMask: Uint8Array | null = null;
+  let plotMaskEntry: CachedPlotMaskEntry | null = null;
   if (params.clipToPlotBox !== false && plotBoxPolygon && plotBoxPolygon.length >= 3) {
-    plotMask = createMask(width, height);
-
-    let pMinX = Infinity;
-    let pMaxX = -Infinity;
-    let pMinY = Infinity;
-    let pMaxY = -Infinity;
-    for (const pt of plotBoxPolygon) {
-      if (pt.px < pMinX) pMinX = pt.px;
-      if (pt.px > pMaxX) pMaxX = pt.px;
-      if (pt.py < pMinY) pMinY = pt.py;
-      if (pt.py > pMaxY) pMaxY = pt.py;
-    }
-
-    // Check whether plotBoxPolygon is a flat axis-aligned rectangle (affine XY plot).
-    // If calibrated tick pins are inset inside Matplotlib/Origin axis margins (e.g. ticks 0..250
-    // while data reaches 277 inside the black spines), expand strictly to the enclosing outer spines
-    // so margin data points are never chopped off while titles, ticks, and sibling panels stay excluded.
-    let usedExpandedSpineBox = false;
-    let legendSearchRect = {
-      x: pMinX,
-      y: pMinY,
-      width: pMaxX - pMinX,
-      height: pMaxY - pMinY,
-    };
-
-    if (plotBoxPolygon.length === 4 && pMaxX - pMinX >= 40 && pMaxY - pMinY >= 35) {
-      const isAxisAligned = plotBoxPolygon.every((pt, idx) => {
-        const next = plotBoxPolygon[(idx + 1) % 4]!;
-        return Math.abs(pt.px - next.px) <= 3 || Math.abs(pt.py - next.py) <= 3;
+    const isDarkInk =
+      params.colorFilter.mode === 'foreground' &&
+      params.colorFilter.swatches.length > 0 &&
+      params.colorFilter.swatches.every((sw) => {
+        const lab = rgbToLab(sw);
+        return lab.L < 40 && Math.hypot(lab.a, lab.b) < 16;
       });
-      if (isAxisAligned) {
-        const expanded = expandToEnclosingSpineBox(rgba, width, height, legendSearchRect);
-        const grewOutward =
-          expanded.x < legendSearchRect.x - 1 ||
-          expanded.y < legendSearchRect.y - 1 ||
-          expanded.x + expanded.width > legendSearchRect.x + legendSearchRect.width + 1 ||
-          expanded.y + expanded.height > legendSearchRect.y + legendSearchRect.height + 1;
-        if (grewOutward && expanded.width >= 40 && expanded.height >= 35) {
-          const isDarkInk =
-            params.colorFilter.mode === 'foreground' &&
-            params.colorFilter.swatches.length > 0 &&
-            params.colorFilter.swatches.every((sw) => {
-              const lab = rgbToLab(sw);
-              return lab.L < 40 && Math.hypot(lab.a, lab.b) < 16;
-            });
-          const spineInset = isDarkInk || params.plotBoxMarginPx < 0 ? 5 : 2;
-          const safeW = Math.max(4, expanded.width - spineInset * 2);
-          const safeH = Math.max(4, expanded.height - spineInset * 2);
+
+    let polyKey = '';
+    for (let i = 0; i < plotBoxPolygon.length; i++) {
+      const pt = plotBoxPolygon[i]!;
+      polyKey += `${Math.round(pt.px * 10)},${Math.round(pt.py * 10)};`;
+    }
+    const cacheKey = `${width}x${height}@${rgba.byteOffset}|${polyKey}|${isDarkInk ? 1 : 0}|${params.plotBoxMarginPx}`;
+    const fp = computeRgbaFingerprint(rgba, width, height);
+    let bufMap = plotMaskCache.get(rgba.buffer);
+    const cached = bufMap?.get(cacheKey);
+    if (cached && cached.fp === fp) {
+      plotMaskEntry = cached;
+    } else {
+      const plotMask = createMask(width, height);
+
+      let pMinX = Infinity;
+      let pMaxX = -Infinity;
+      let pMinY = Infinity;
+      let pMaxY = -Infinity;
+      for (const pt of plotBoxPolygon) {
+        if (pt.px < pMinX) pMinX = pt.px;
+        if (pt.px > pMaxX) pMaxX = pt.px;
+        if (pt.py < pMinY) pMinY = pt.py;
+        if (pt.py > pMaxY) pMaxY = pt.py;
+      }
+
+      // Check whether plotBoxPolygon is a flat axis-aligned rectangle (affine XY plot).
+      let usedExpandedSpineBox = false;
+      let simpleBoxMinX = 0;
+      let simpleBoxMaxX = width - 1;
+      let simpleBoxMinY = 0;
+      let simpleBoxMaxY = height - 1;
+      let legendSearchRect = {
+        x: pMinX,
+        y: pMinY,
+        width: pMaxX - pMinX,
+        height: pMaxY - pMinY,
+      };
+
+      if (plotBoxPolygon.length === 4 && pMaxX - pMinX >= 40 && pMaxY - pMinY >= 35) {
+        const isAxisAligned = plotBoxPolygon.every((pt, idx) => {
+          const next = plotBoxPolygon[(idx + 1) % 4]!;
+          return Math.abs(pt.px - next.px) <= 3 || Math.abs(pt.py - next.py) <= 3;
+        });
+        if (isAxisAligned) {
+          const expanded = expandToEnclosingSpineBox(rgba, width, height, legendSearchRect);
+          const grewOutward =
+            expanded.x < legendSearchRect.x - 1 ||
+            expanded.y < legendSearchRect.y - 1 ||
+            expanded.x + expanded.width > legendSearchRect.x + legendSearchRect.width + 1 ||
+            expanded.y + expanded.height > legendSearchRect.y + legendSearchRect.height + 1;
+          if (grewOutward && expanded.width >= 40 && expanded.height >= 35) {
+            const spineInset = isDarkInk || params.plotBoxMarginPx < 0 ? 5 : 2;
+            const safeW = Math.max(4, expanded.width - spineInset * 2);
+            const safeH = Math.max(4, expanded.height - spineInset * 2);
+            const rx = expanded.x + spineInset;
+            const ry = expanded.y + spineInset;
+            applyBoxMask(
+              plotMask,
+              width,
+              height,
+              {
+                x: rx,
+                y: ry,
+                width: safeW,
+                height: safeH,
+              },
+              false,
+            );
+            simpleBoxMinX = Math.max(0, Math.floor(rx));
+            simpleBoxMaxX = Math.min(width - 1, Math.ceil(rx + safeW) - 1);
+            simpleBoxMinY = Math.max(0, Math.floor(ry));
+            simpleBoxMaxY = Math.min(height - 1, Math.ceil(ry + safeH) - 1);
+            legendSearchRect = expanded;
+            usedExpandedSpineBox = true;
+          }
+        }
+      }
+
+      if (!usedExpandedSpineBox) {
+        const poly =
+          params.plotBoxMarginPx !== 0
+            ? offsetPolygon(plotBoxPolygon, params.plotBoxMarginPx)
+            : plotBoxPolygon;
+        applyPolygonMask(plotMask, width, height, poly, false);
+        let qMinX = Infinity;
+        let qMaxX = -Infinity;
+        let qMinY = Infinity;
+        let qMaxY = -Infinity;
+        for (const pt of poly) {
+          if (pt.px < qMinX) qMinX = pt.px;
+          if (pt.px > qMaxX) qMaxX = pt.px;
+          if (pt.py < qMinY) qMinY = pt.py;
+          if (pt.py > qMaxY) qMaxY = pt.py;
+        }
+        simpleBoxMinX = Math.max(0, Math.floor(qMinX));
+        simpleBoxMaxX = Math.min(width - 1, Math.ceil(qMaxX));
+        simpleBoxMinY = Math.max(0, Math.floor(qMinY));
+        simpleBoxMaxY = Math.min(height - 1, Math.ceil(qMaxY));
+      }
+
+      // Automatically detect bordered legend boxes strictly inside the plot frame and zero them
+      // out (with 2px safety margin) so legend symbols never pollute extracted curves or dots.
+      let legendCount = 0;
+      if (legendSearchRect.width >= 70 && legendSearchRect.height >= 55) {
+        const legendBoxes = detectLegendBoxesSync(rgba, width, height, legendSearchRect);
+        legendCount = legendBoxes.length;
+        for (const lb of legendBoxes) {
           applyBoxMask(
             plotMask,
             width,
             height,
             {
-              x: expanded.x + spineInset,
-              y: expanded.y + spineInset,
-              width: safeW,
-              height: safeH,
+              x: lb.x - 2,
+              y: lb.y - 2,
+              width: lb.width + 4,
+              height: lb.height + 4,
             },
-            false,
+            true,
           );
-          legendSearchRect = expanded;
-          usedExpandedSpineBox = true;
         }
       }
-    }
 
-    if (!usedExpandedSpineBox) {
-      const poly =
-        params.plotBoxMarginPx !== 0
-          ? offsetPolygon(plotBoxPolygon, params.plotBoxMarginPx)
-          : plotBoxPolygon;
-      applyPolygonMask(plotMask, width, height, poly, false);
-    }
-
-    // Automatically detect bordered legend boxes strictly inside the plot frame and zero them
-    // out (with 2px safety margin) so legend symbols never pollute extracted curves or dots.
-    if (legendSearchRect.width >= 70 && legendSearchRect.height >= 55) {
-      const legendBoxes = detectLegendBoxesSync(rgba, width, height, legendSearchRect);
-      for (const lb of legendBoxes) {
-        applyBoxMask(
-          plotMask,
-          width,
-          height,
-          {
-            x: lb.x - 2,
-            y: lb.y - 2,
-            width: lb.width + 4,
-            height: lb.height + 4,
-          },
-          true,
-        );
+      plotMaskEntry = {
+        fp,
+        mask: plotMask,
+        minX: simpleBoxMinX,
+        maxX: simpleBoxMaxX,
+        minY: simpleBoxMinY,
+        maxY: simpleBoxMaxY,
+        isSimpleRect: usedExpandedSpineBox && legendCount === 0,
+      };
+      if (!bufMap) {
+        bufMap = new Map();
+        plotMaskCache.set(rgba.buffer, bufMap);
       }
+      if (bufMap.size >= 16) {
+        const oldest = bufMap.keys().next().value;
+        if (oldest !== undefined) bufMap.delete(oldest);
+      }
+      bufMap.set(cacheKey, plotMaskEntry);
     }
   }
+
+  const plotMask = plotMaskEntry ? plotMaskEntry.mask : null;
+
+  let scanX0 = plotMaskEntry ? plotMaskEntry.minX : 0;
+  let scanX1 = plotMaskEntry ? plotMaskEntry.maxX : width - 1;
+  let scanY0 = plotMaskEntry ? plotMaskEntry.minY : 0;
+  let scanY1 = plotMaskEntry ? plotMaskEntry.maxY : height - 1;
 
   let roiClipMask: Uint8Array | null = null;
   if (hasUserMask && plotMask) {
     roiClipMask = new Uint8Array(total);
-    for (let i = 0; i < total; i++) {
-      roiClipMask[i] = userMask![i]! !== 0 && plotMask[i]! !== 0 ? 1 : 0;
+    for (let y = scanY0; y <= scanY1; y++) {
+      const row = y * width;
+      for (let x = scanX0; x <= scanX1; x++) {
+        const idx = row + x;
+        if (userMask![idx]! !== 0 && plotMask[idx]! !== 0) {
+          roiClipMask[idx] = 1;
+        }
+      }
     }
   } else if (hasUserMask) {
     roiClipMask = userMask;
@@ -166,33 +304,248 @@ function segmentForeground(
   }
 
   const compiled = compileColorFilter(params.colorFilter);
+  const binDec = compiled._binDecision;
+  const isFgMode = params.colorFilter.mode === 'foreground';
   const thresh = Math.max(1, params.colorFilter.threshold);
+  const invThresh = 1 / thresh;
+  const invBgDenom = 1 / Math.max(20, thresh);
   let matchedPixelCount = 0;
 
-  for (let i = 0; i < total; i++) {
-    if (roiClipMask && roiClipMask[i]! === 0) continue;
-    const off = i * 4;
-    const { match, distance } = matchesCompiledFilter(
-      rgba[off]!,
-      rgba[off + 1]!,
-      rgba[off + 2]!,
-      rgba[off + 3]!,
-      compiled,
-    );
-    distances[i] = distance;
-    if (match) {
-      fgMask[i] = 1;
-      matchedPixelCount++;
-      if (params.colorFilter.mode === 'foreground') {
-        const ratio = distance / thresh;
-        weights[i] = Math.max(0.15, Math.exp(-0.75 * ratio * ratio));
-      } else {
-        weights[i] = Math.min(1, 0.35 + (distance - thresh) / Math.max(20, thresh));
+  let fgMinX = width;
+  let fgMaxX = -1;
+  let fgMinY = height;
+  let fgMaxY = -1;
+
+  const skipMaskCheck = !hasUserMask && (!plotMaskEntry || plotMaskEntry.isSimpleRect);
+  const useUint32FastPath = IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0;
+
+  let lastRejectPx32 = -1;
+  let lastMatchPx32 = -1;
+  let lastMatchDist = 0;
+  let lastMatchWeight = 0;
+
+  if (useUint32FastPath) {
+    const rgba32 = new Uint32Array(rgba.buffer, rgba.byteOffset, total);
+    if (skipMaskCheck) {
+      for (let y = scanY0; y <= scanY1; y++) {
+        const row = y * width;
+        for (let x = scanX0; x <= scanX1; x++) {
+          const i = row + x;
+          const px32 = rgba32[i]!;
+          if (px32 === lastRejectPx32) continue;
+          if (px32 === lastMatchPx32) {
+            distances[i] = lastMatchDist;
+            fgMask[i] = 1;
+            weights[i] = lastMatchWeight;
+            matchedPixelCount++;
+            if (x < fgMinX) fgMinX = x;
+            if (x > fgMaxX) fgMaxX = x;
+            if (y < fgMinY) fgMinY = y;
+            if (y > fgMaxY) fgMaxY = y;
+            continue;
+          }
+
+          const r = px32 & 255;
+          const g = (px32 >>> 8) & 255;
+          const b = (px32 >>> 16) & 255;
+          const a = px32 >>> 24;
+          if (a === 255) {
+            const bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+            if (binDec[bin] === 1) {
+              lastRejectPx32 = px32;
+              continue;
+            }
+          }
+          const distance = classifyCompiledPixel(r, g, b, a, compiled);
+          if (distance < 0) {
+            lastRejectPx32 = px32;
+            continue;
+          }
+
+          let w: number;
+          if (isFgMode) {
+            const ratio = distance * invThresh;
+            const ew = Math.exp(-0.75 * ratio * ratio);
+            w = ew > 0.15 ? ew : 0.15;
+          } else {
+            const bw = 0.35 + (distance - thresh) * invBgDenom;
+            w = bw < 1 ? bw : 1;
+          }
+          lastMatchPx32 = px32;
+          lastMatchDist = distance;
+          lastMatchWeight = w;
+
+          distances[i] = distance;
+          fgMask[i] = 1;
+          weights[i] = w;
+          matchedPixelCount++;
+          if (x < fgMinX) fgMinX = x;
+          if (x > fgMaxX) fgMaxX = x;
+          if (y < fgMinY) fgMinY = y;
+          if (y > fgMaxY) fgMaxY = y;
+        }
+      }
+    } else {
+      const clip = roiClipMask!;
+      for (let y = scanY0; y <= scanY1; y++) {
+        const row = y * width;
+        for (let x = scanX0; x <= scanX1; x++) {
+          const i = row + x;
+          const px32 = rgba32[i]!;
+          if (px32 === lastRejectPx32) continue;
+          if (clip[i]! === 0) continue;
+          if (px32 === lastMatchPx32) {
+            distances[i] = lastMatchDist;
+            fgMask[i] = 1;
+            weights[i] = lastMatchWeight;
+            matchedPixelCount++;
+            if (x < fgMinX) fgMinX = x;
+            if (x > fgMaxX) fgMaxX = x;
+            if (y < fgMinY) fgMinY = y;
+            if (y > fgMaxY) fgMaxY = y;
+            continue;
+          }
+
+          const r = px32 & 255;
+          const g = (px32 >>> 8) & 255;
+          const b = (px32 >>> 16) & 255;
+          const a = px32 >>> 24;
+          if (a === 255) {
+            const bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+            if (binDec[bin] === 1) {
+              lastRejectPx32 = px32;
+              continue;
+            }
+          }
+          const distance = classifyCompiledPixel(r, g, b, a, compiled);
+          if (distance < 0) {
+            lastRejectPx32 = px32;
+            continue;
+          }
+
+          let w: number;
+          if (isFgMode) {
+            const ratio = distance * invThresh;
+            const ew = Math.exp(-0.75 * ratio * ratio);
+            w = ew > 0.15 ? ew : 0.15;
+          } else {
+            const bw = 0.35 + (distance - thresh) * invBgDenom;
+            w = bw < 1 ? bw : 1;
+          }
+          lastMatchPx32 = px32;
+          lastMatchDist = distance;
+          lastMatchWeight = w;
+
+          distances[i] = distance;
+          fgMask[i] = 1;
+          weights[i] = w;
+          matchedPixelCount++;
+          if (x < fgMinX) fgMinX = x;
+          if (x > fgMaxX) fgMaxX = x;
+          if (y < fgMinY) fgMinY = y;
+          if (y > fgMaxY) fgMaxY = y;
+        }
+      }
+    }
+  } else if (skipMaskCheck) {
+    for (let y = scanY0; y <= scanY1; y++) {
+      const row = y * width;
+      for (let x = scanX0; x <= scanX1; x++) {
+        const i = row + x;
+        const off = i << 2;
+        const r = rgba[off]!;
+        const g = rgba[off + 1]!;
+        const b = rgba[off + 2]!;
+        const a = rgba[off + 3]!;
+        if (a === 255) {
+          const bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+          if (binDec[bin] === 1) continue;
+        }
+        const distance = classifyCompiledPixel(r, g, b, a, compiled);
+        if (distance < 0) continue;
+
+        distances[i] = distance;
+        fgMask[i] = 1;
+        matchedPixelCount++;
+        if (x < fgMinX) fgMinX = x;
+        if (x > fgMaxX) fgMaxX = x;
+        if (y < fgMinY) fgMinY = y;
+        if (y > fgMaxY) fgMaxY = y;
+
+        if (isFgMode) {
+          const ratio = distance * invThresh;
+          const w = Math.exp(-0.75 * ratio * ratio);
+          weights[i] = w > 0.15 ? w : 0.15;
+        } else {
+          const w = 0.35 + (distance - thresh) * invBgDenom;
+          weights[i] = w < 1 ? w : 1;
+        }
+      }
+    }
+  } else {
+    const clip = roiClipMask!;
+    for (let y = scanY0; y <= scanY1; y++) {
+      const row = y * width;
+      for (let x = scanX0; x <= scanX1; x++) {
+        const i = row + x;
+        if (clip[i]! === 0) continue;
+        const off = i << 2;
+        const r = rgba[off]!;
+        const g = rgba[off + 1]!;
+        const b = rgba[off + 2]!;
+        const a = rgba[off + 3]!;
+        if (a === 255) {
+          const bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+          if (binDec[bin] === 1) continue;
+        }
+        const distance = classifyCompiledPixel(r, g, b, a, compiled);
+        if (distance < 0) continue;
+
+        distances[i] = distance;
+        fgMask[i] = 1;
+        matchedPixelCount++;
+        if (x < fgMinX) fgMinX = x;
+        if (x > fgMaxX) fgMaxX = x;
+        if (y < fgMinY) fgMinY = y;
+        if (y > fgMaxY) fgMaxY = y;
+
+        if (isFgMode) {
+          const ratio = distance * invThresh;
+          const w = Math.exp(-0.75 * ratio * ratio);
+          weights[i] = w > 0.15 ? w : 0.15;
+        } else {
+          const w = 0.35 + (distance - thresh) * invBgDenom;
+          weights[i] = w < 1 ? w : 1;
+        }
       }
     }
   }
 
-  return { fgMask, weights, distances, matchedPixelCount, roiClipMask };
+  if (matchedPixelCount > 0) {
+    _segDirtyStart = fgMinY * width + fgMinX;
+    _segDirtyEnd = fgMaxY * width + fgMaxX + 1;
+  } else {
+    fgMinX = 0;
+    fgMaxX = -1;
+    fgMinY = 0;
+    fgMaxY = -1;
+  }
+
+  return {
+    fgMask,
+    weights,
+    distances,
+    matchedPixelCount,
+    roiClipMask,
+    fgMinX,
+    fgMaxX,
+    fgMinY,
+    fgMaxY,
+    scanX0,
+    scanX1,
+    scanY0,
+    scanY1,
+  };
 }
 
 /* ============================================================================
@@ -350,7 +703,7 @@ function evalNonUniformCurve(
 function extractAveragingWindow(
   field: SegmentedField,
   width: number,
-  height: number,
+  _height: number,
   params: ExtractionParams,
 ): ExtractedCandidatePoint[] {
   const dxStep = Math.max(1, params.dxPx);
@@ -365,14 +718,14 @@ function extractAveragingWindow(
 
   const colClusters: ColCluster[] = [];
 
-  for (let x = 0; x < width; x++) {
+  for (let x = field.fgMinX; x <= field.fgMaxX; x++) {
     let inRun = false;
     let lastY = -1;
     let sumY = 0;
     let sumW = 0;
     let deSum = 0;
 
-    for (let y = 0; y < height; y++) {
+    for (let y = field.fgMinY; y <= field.fgMaxY; y++) {
       const idx = y * width + x;
       if (field.fgMask[idx]! !== 0) {
         const w = field.weights[idx]!;
@@ -478,6 +831,7 @@ function extractStepAxis(
 
     for (const cx of cols) {
       const ix = Math.max(0, Math.min(width - 1, Math.floor(cx)));
+      if (ix + 1 < field.fgMinX || ix - 1 > field.fgMaxX) continue;
       let inRun = false;
       let lastY = -1;
       let sumX = 0;
@@ -485,10 +839,10 @@ function extractStepAxis(
       let sumW = 0;
       let deSum = 0;
 
-      const xLo = Math.max(0, ix - 1);
-      const xHi = Math.min(width - 1, ix + 1);
+      const xLo = Math.max(field.fgMinX, ix - 1);
+      const xHi = Math.min(field.fgMaxX, ix + 1);
 
-      for (let y = 0; y < height; y++) {
+      for (let y = field.fgMinY; y <= field.fgMaxY; y++) {
         const row = y * width;
         let rowW = 0;
         let rowX = 0;
@@ -547,8 +901,9 @@ function extractStepAxis(
   const stepY = Math.max(1, params.dyPx);
   for (let y = 0; y < height; y += stepY) {
     const iy = Math.max(0, Math.min(height - 1, Math.floor(y)));
-    const yLo = Math.max(0, iy - 1);
-    const yHi = Math.min(height - 1, iy + 1);
+    if (iy + 1 < field.fgMinY || iy - 1 > field.fgMaxY) continue;
+    const yLo = Math.max(field.fgMinY, iy - 1);
+    const yHi = Math.min(field.fgMaxY, iy + 1);
     let inRun = false;
     let lastX = -1;
     let sumX = 0;
@@ -556,7 +911,7 @@ function extractStepAxis(
     let sumW = 0;
     let deSum = 0;
 
-    for (let x = 0; x < width; x++) {
+    for (let x = field.fgMinX; x <= field.fgMaxX; x++) {
       let colW = 0;
       let colY = 0;
       let colDe = 0;
@@ -617,7 +972,7 @@ function extractStepAxis(
 function extractXStepInterpolated(
   field: SegmentedField,
   width: number,
-  height: number,
+  _height: number,
   params: ExtractionParams,
   axisSystem: AxisSystem,
   customOnly: boolean,
@@ -625,10 +980,10 @@ function extractXStepInterpolated(
   const rawXs: number[] = [];
   const rawYs: number[] = [];
 
-  for (let x = 0; x < width; x++) {
+  for (let x = field.fgMinX; x <= field.fgMaxX; x++) {
     let sumY = 0;
     let sumW = 0;
-    for (let y = 0; y < height; y++) {
+    for (let y = field.fgMinY; y <= field.fgMaxY; y++) {
       const idx = y * width + x;
       if (field.fgMask[idx]! !== 0) {
         const w = field.weights[idx]!;
@@ -1665,9 +2020,11 @@ function mergeOccludedMarkerFragments(
         if (field.fgMask[idx]! !== 0) continue;
         nonFgCount++;
         const off = idx * 4;
-        const [L, la, lb] = rgbBytesToLabTuple(rgba[off]!, rgba[off + 1]!, rgba[off + 2]!);
-        const deBg = Math.hypot(L - bgLab.L, la - bgLab.a, lb - bgLab.b);
-        if (deBg >= 18) occluderCount++;
+        rgbBytesToLabInto(rgba[off]!, rgba[off + 1]!, rgba[off + 2]!, _extLabScratchA, 0);
+        const dL = _extLabScratchA[0]! - bgLab.L;
+        const da = _extLabScratchA[1]! - bgLab.a;
+        const db = _extLabScratchA[2]! - bgLab.b;
+        if (dL * dL + da * da + db * db >= 324) occluderCount++;
       }
 
       if (nonFgCount >= 1 && occluderCount / nonFgCount >= 0.55) {
@@ -1752,10 +2109,15 @@ function extractBlobMarkers(
   params: ExtractionParams,
 ): ExtractedCandidatePoint[] {
   const total = width * height;
-  const visited = new Uint8Array(total);
-  const compState = new Uint8Array(total);
-  const dilatedFlag = new Uint8Array(total);
-  const queue = new Int32Array(total);
+  if (field.fgMaxX < field.fgMinX || field.fgMaxY < field.fgMinY) return [];
+
+  ensureBlobPool(total);
+  const visited = _blobVisited;
+  const compState = _blobCompState;
+  const dilatedFlag = _blobDilatedFlag;
+  const queue = _blobQueue;
+  visited.fill(0, field.fgMinY * width, (field.fgMaxY + 1) * width);
+
   const candidates: Array<{ pt: ExtractedCandidatePoint; priority: number; nmsR: number }> = [];
   const hollowExclusions: Array<{ px: number; py: number; r: number }> = [];
   const compactFragments: CompactBlobFragment[] = [];
@@ -1765,9 +2127,9 @@ function extractBlobMarkers(
   const minCirc = Math.max(0, Math.min(1, params.minCircularity));
   const minFragmentArea = Math.max(4, Math.min(minArea, Math.floor(minArea * 0.35)));
 
-  for (let y = 0; y < height; y++) {
+  for (let y = field.fgMinY; y <= field.fgMaxY; y++) {
     const row = y * width;
-    for (let x = 0; x < width; x++) {
+    for (let x = field.fgMinX; x <= field.fgMaxX; x++) {
       const start = row + x;
       if (field.fgMask[start]! === 0 || visited[start]! !== 0) continue;
 
@@ -2817,32 +3179,44 @@ function extractAreaFill(
   const vLen2 = vR * vR + vG * vG + vB * vB;
 
   if (vLen2 > 200) {
-    for (let i = 0; i < width * height; i++) {
-      if (bandMask[i]! !== 0) continue;
-      if (field.roiClipMask && field.roiClipMask[i]! === 0) continue;
-      const off = i * 4;
-      const pr = rgba[off]!;
-      const pg = rgba[off + 1]!;
-      const pb = rgba[off + 2]!;
+    const residMax = Math.min(10, thresh * 0.5);
+    const residMaxSq = residMax * residMax;
+    const bgL = bgLab.L;
+    const bgA = bgLab.a;
+    const bgB = bgLab.b;
+    const invVLen2 = 1 / vLen2;
+    for (let y = field.scanY0; y <= field.scanY1; y++) {
+      const row = y * width;
+      for (let x = field.scanX0; x <= field.scanX1; x++) {
+        const i = row + x;
+        if (bandMask[i]! !== 0) continue;
+        if (field.roiClipMask && field.roiClipMask[i]! === 0) continue;
+        const off = i << 2;
+        const pr = rgba[off]!;
+        const pg = rgba[off + 1]!;
+        const pb = rgba[off + 2]!;
 
-      // Solve optimal Porter-Duff opacity alpha: P = alpha * target + (1 - alpha) * bg
-      const alpha =
-        ((pr - bgRgb.r) * vR + (pg - bgRgb.g) * vG + (pb - bgRgb.b) * vB) / vLen2;
-      if (alpha >= 0.15 && alpha <= 1.05) {
-        const aClamped = Math.min(1, alpha);
-        const predR = bgRgb.r + aClamped * vR;
-        const predG = bgRgb.g + aClamped * vG;
-        const predB = bgRgb.b + aClamped * vB;
-        const [pL, pA, pB] = rgbBytesToLabTuple(pr, pg, pb);
-        const [eL, eA, eB] = rgbBytesToLabTuple(
-          Math.round(predR),
-          Math.round(predG),
-          Math.round(predB),
-        );
-        const residDe = Math.hypot(pL - eL, pA - eA, pB - eB);
-        const bgDe = Math.hypot(pL - bgLab.L, pA - bgLab.a, pB - bgLab.b);
-        if (residDe <= Math.min(10, thresh * 0.5) && bgDe >= 6) {
-          bandMask[i] = 1;
+        // Solve optimal Porter-Duff opacity alpha: P = alpha * target + (1 - alpha) * bg
+        const alpha =
+          ((pr - bgRgb.r) * vR + (pg - bgRgb.g) * vG + (pb - bgRgb.b) * vB) * invVLen2;
+        if (alpha >= 0.15 && alpha <= 1.05) {
+          const aClamped = alpha < 1 ? alpha : 1;
+          const predR = Math.round(bgRgb.r + aClamped * vR);
+          const predG = Math.round(bgRgb.g + aClamped * vG);
+          const predB = Math.round(bgRgb.b + aClamped * vB);
+          rgbBytesToLabInto(pr, pg, pb, _extLabScratchA, 0);
+          rgbBytesToLabInto(predR, predG, predB, _extLabScratchB, 0);
+          const dL = _extLabScratchA[0]! - _extLabScratchB[0]!;
+          const dA = _extLabScratchA[1]! - _extLabScratchB[1]!;
+          const dB = _extLabScratchA[2]! - _extLabScratchB[2]!;
+          if (dL * dL + dA * dA + dB * dB <= residMaxSq) {
+            const bL = _extLabScratchA[0]! - bgL;
+            const bA = _extLabScratchA[1]! - bgA;
+            const bB = _extLabScratchA[2]! - bgB;
+            if (bL * bL + bA * bA + bB * bB >= 36) {
+              bandMask[i] = 1;
+            }
+          }
         }
       }
     }
@@ -2854,7 +3228,7 @@ function extractAreaFill(
   for (let x = 0; x < width; x += step) {
     let topY = -1;
     let botY = -1;
-    for (let y = 0; y < height; y++) {
+    for (let y = field.scanY0; y <= field.scanY1; y++) {
       if (bandMask[y * width + x]! !== 0) {
         if (topY === -1) topY = y;
         botY = y;
@@ -2867,10 +3241,18 @@ function extractAreaFill(
     if (topY > 0) {
       const oIn = (topY * width + x) * 4;
       const oOut = ((topY - 1) * width + x) * 4;
-      const [inL, inA, inB] = rgbBytesToLabTuple(rgba[oIn]!, rgba[oIn + 1]!, rgba[oIn + 2]!);
-      const [ouL, ouA, ouB] = rgbBytesToLabTuple(rgba[oOut]!, rgba[oOut + 1]!, rgba[oOut + 2]!);
-      const dIn = Math.hypot(inL - targetLab.L, inA - targetLab.a, inB - targetLab.b);
-      const dOut = Math.hypot(ouL - targetLab.L, ouA - targetLab.a, ouB - targetLab.b);
+      rgbBytesToLabInto(rgba[oIn]!, rgba[oIn + 1]!, rgba[oIn + 2]!, _extLabScratchA, 0);
+      rgbBytesToLabInto(rgba[oOut]!, rgba[oOut + 1]!, rgba[oOut + 2]!, _extLabScratchB, 0);
+      const dIn = Math.hypot(
+        _extLabScratchA[0]! - targetLab.L,
+        _extLabScratchA[1]! - targetLab.a,
+        _extLabScratchA[2]! - targetLab.b,
+      );
+      const dOut = Math.hypot(
+        _extLabScratchB[0]! - targetLab.L,
+        _extLabScratchB[1]! - targetLab.a,
+        _extLabScratchB[2]! - targetLab.b,
+      );
       const frac = dOut > dIn ? Math.max(0, Math.min(0.5, dIn / (dIn + dOut))) : 0;
       upperPy = topY + frac;
     }
@@ -2946,10 +3328,10 @@ function extractPieWedges(
       const iy = Math.round(p.py);
       if (ix < 0 || ix >= width || iy < 0 || iy >= height) continue;
       const off = (iy * width + ix) * 4;
-      const [L, a, lb] = rgbBytesToLabTuple(rgba[off]!, rgba[off + 1]!, rgba[off + 2]!);
-      sL += L;
-      sA += a;
-      sB += lb;
+      rgbBytesToLabInto(rgba[off]!, rgba[off + 1]!, rgba[off + 2]!, _extLabScratchA, 0);
+      sL += _extLabScratchA[0]!;
+      sA += _extLabScratchA[1]!;
+      sB += _extLabScratchA[2]!;
       cnt++;
     }
     if (cnt > 0) {
@@ -3158,6 +3540,12 @@ export function runExtractionSync(
         smoothWindow: params.smoothWindow,
         seedPoint: params.seedPoint,
         weights: field.weights,
+        roi: {
+          minX: field.fgMinX,
+          maxX: field.fgMaxX,
+          minY: field.fgMinY,
+          maxY: field.fgMaxY,
+        },
       });
       points = traced.points;
       break;

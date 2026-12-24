@@ -86,6 +86,7 @@ import {
 const HISTORY_LIMIT = 60;
 const THEME_STORAGE_KEY = 'plotdigitizer-theme';
 const AUTOSAVE_STORAGE_KEY = 'pd_autosave_v1';
+const AUTOSAVE_IMAGE_STORAGE_KEY = 'pd_autosave_img_v1';
 const AUTOSAVE_MAX_IMAGE_CHARS = 2_500_000;
 
 export interface DetectedPlotBoxOffer {
@@ -107,6 +108,7 @@ interface SavedSessionPayload {
   savedAtIso: string;
   title: string;
   project: ProjectDocument;
+  imageStoredSeparately?: boolean;
   omittedLargeImage?: boolean;
 }
 
@@ -418,6 +420,11 @@ export interface StudioState {
     erase?: boolean,
     recordHistory?: boolean,
   ) => void;
+  applyMaskBrushSegments: (
+    segments: Array<{ from: PixelPoint; to: PixelPoint }>,
+    erase?: boolean,
+    recordHistory?: boolean,
+  ) => void;
   applyMaskPolygonPoints: (polygon: PixelPoint[], erase?: boolean) => void;
   invertCurrentMask: () => void;
   clearCurrentMask: () => void;
@@ -500,6 +507,9 @@ function getInitialTheme(): ThemeMode {
   return 'light';
 }
 
+let lastPersistedImageDataUrl: string | null = null;
+let lastPersistedImageOk = false;
+
 function readSavedSessionPayload(): SavedSessionPayload | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -516,19 +526,45 @@ function readSavedSessionPayload(): SavedSessionPayload | null {
     ) {
       return null;
     }
-    const hasImage = typeof parsed.project.imageDataUrl === 'string' && parsed.project.imageDataUrl.length > 0;
+
+    // Backwards-compatible image rehydration:
+    // 1. Legacy `pd_autosave_v1` payloads embed `project.imageDataUrl` directly.
+    // 2. New split payloads store large `imageDataUrl` separately in `pd_autosave_img_v1`.
+    let project = parsed.project;
+    let omittedLargeImage = Boolean(parsed.omittedLargeImage);
+    const hasEmbeddedImage =
+      typeof project.imageDataUrl === 'string' && project.imageDataUrl.length > 0;
+    if (!hasEmbeddedImage && !omittedLargeImage) {
+      try {
+        const separateImg = window.localStorage.getItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+        if (typeof separateImg === 'string' && separateImg.length > 0) {
+          project = { ...project, imageDataUrl: separateImg };
+        } else if (parsed.imageStoredSeparately) {
+          omittedLargeImage = true;
+        }
+      } catch {
+        omittedLargeImage = true;
+      }
+    }
+
+    const hasImage =
+      typeof project.imageDataUrl === 'string' && project.imageDataUrl.length > 0;
     const hasWork =
-      parsed.project.axisSystems.some((a) => a.pins.length > 0) ||
-      parsed.project.datasets.some((d) => d.points.length > 0);
+      project.axisSystems.some((a) => a.pins.length > 0) ||
+      project.datasets.some((d) => d.points.length > 0);
     if (!hasImage && !hasWork) return null;
     return {
-      savedAtIso: typeof parsed.savedAtIso === 'string' ? parsed.savedAtIso : new Date().toISOString(),
+      savedAtIso:
+        typeof parsed.savedAtIso === 'string'
+          ? parsed.savedAtIso
+          : new Date().toISOString(),
       title:
         typeof parsed.title === 'string' && parsed.title.trim().length > 0
           ? parsed.title
-          : parsed.project.title || 'Untitled digitization',
-      project: parsed.project,
-      omittedLargeImage: Boolean(parsed.omittedLargeImage),
+          : project.title || 'Untitled digitization',
+      project,
+      imageStoredSeparately: parsed.imageStoredSeparately,
+      omittedLargeImage: omittedLargeImage || !hasImage,
     };
   } catch {
     return null;
@@ -538,15 +574,45 @@ function readSavedSessionPayload(): SavedSessionPayload | null {
 function writeAutosaveProject(project: ProjectDocument): boolean {
   if (typeof window === 'undefined' || !project.imageDataUrl) return false;
   const title = project.title || 'Untitled digitization';
-  const imageTooLarge = project.imageDataUrl.length > AUTOSAVE_MAX_IMAGE_CHARS;
 
-  const tryPersist = (includeImage: boolean): boolean => {
+  // Persist the multi-MB `imageDataUrl` ONLY when the image itself changes,
+  // keeping routine edit autosaves to ~5 KB (<0.2 ms JSON.stringify).
+  if (project.imageDataUrl !== lastPersistedImageDataUrl) {
+    const imageTooLarge = project.imageDataUrl.length > AUTOSAVE_MAX_IMAGE_CHARS;
+    if (imageTooLarge) {
+      try {
+        window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+      } catch {
+        // Ignore storage error
+      }
+      lastPersistedImageDataUrl = project.imageDataUrl;
+      lastPersistedImageOk = false;
+    } else {
+      try {
+        window.localStorage.setItem(AUTOSAVE_IMAGE_STORAGE_KEY, project.imageDataUrl);
+        lastPersistedImageDataUrl = project.imageDataUrl;
+        lastPersistedImageOk = true;
+      } catch {
+        try {
+          window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+        } catch {
+          // Ignore storage error
+        }
+        lastPersistedImageDataUrl = project.imageDataUrl;
+        lastPersistedImageOk = false;
+      }
+    }
+  }
+
+  const { imageDataUrl: _omittedImage, ...projectWithoutImage } = project;
+  const persistMeta = (imageAvailable: boolean): boolean => {
     try {
       const payload: SavedSessionPayload = {
         savedAtIso: new Date().toISOString(),
         title,
-        project: includeImage ? project : { ...project, imageDataUrl: undefined },
-        omittedLargeImage: includeImage ? undefined : true,
+        project: projectWithoutImage,
+        imageStoredSeparately: imageAvailable ? true : undefined,
+        omittedLargeImage: imageAvailable ? undefined : true,
       };
       window.localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(payload));
       return true;
@@ -555,13 +621,26 @@ function writeAutosaveProject(project: ProjectDocument): boolean {
     }
   };
 
-  if (!imageTooLarge && tryPersist(true)) {
+  if (persistMeta(lastPersistedImageOk)) {
     return true;
   }
-  return tryPersist(false);
+  // If localStorage is near quota because of the stored image, evict image so calibration/points still save
+  if (lastPersistedImageOk) {
+    try {
+      window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    lastPersistedImageOk = false;
+    return persistMeta(false);
+  }
+  return false;
 }
 
-const INITIAL_SAVED_SESSION = readSavedSessionPayload();
+const INITIAL_SAVED_SUMMARY = (() => {
+  const saved = readSavedSessionPayload();
+  return saved ? { title: saved.title } : null;
+})();
 
 function stripExtension(name: string): string {
   return name.replace(/\.[^/.]+$/, '') || 'Untitled digitization';
@@ -1134,8 +1213,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     })),
   dismissDetectedPlotBoxOffer: () => set({ detectedPlotBoxOffer: null }),
 
-  hasSavedSession: INITIAL_SAVED_SESSION !== null,
-  savedSessionTitle: INITIAL_SAVED_SESSION?.title ?? null,
+  hasSavedSession: INITIAL_SAVED_SUMMARY !== null,
+  savedSessionTitle: INITIAL_SAVED_SUMMARY?.title ?? null,
   restoreSavedSession: async () => {
     const saved = readSavedSessionPayload();
     if (!saved) {
@@ -1161,10 +1240,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (typeof window !== 'undefined') {
       try {
         window.localStorage.removeItem(AUTOSAVE_STORAGE_KEY);
+        window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
       } catch {
         // Ignore storage error
       }
     }
+    lastPersistedImageDataUrl = null;
+    lastPersistedImageOk = false;
     set({ hasSavedSession: false, savedSessionTitle: null });
   },
 
@@ -1598,12 +1680,38 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ wandToleranceDeltaE: Math.max(1, Math.min(60, wandToleranceDeltaE)) }),
 
   setCursorTelemetry: (cursorPx, cursorRgb, cursorSnapPx = null) =>
-    set((s) => ({
-      cursorPx,
-      cursorRgb,
-      cursorSnapPx,
-      lastSnapKind: cursorPx === null || cursorSnapPx === null ? 'none' : s.lastSnapKind,
-    })),
+    set((s) => {
+      const samePx =
+        s.cursorPx === cursorPx ||
+        (s.cursorPx !== null &&
+          cursorPx !== null &&
+          s.cursorPx.px === cursorPx.px &&
+          s.cursorPx.py === cursorPx.py);
+      const sameRgb =
+        s.cursorRgb === cursorRgb ||
+        (s.cursorRgb !== null &&
+          cursorRgb !== null &&
+          s.cursorRgb.r === cursorRgb.r &&
+          s.cursorRgb.g === cursorRgb.g &&
+          s.cursorRgb.b === cursorRgb.b);
+      const sameSnap =
+        s.cursorSnapPx === cursorSnapPx ||
+        (s.cursorSnapPx !== null &&
+          cursorSnapPx !== null &&
+          s.cursorSnapPx.px === cursorSnapPx.px &&
+          s.cursorSnapPx.py === cursorSnapPx.py);
+      const nextSnapKind =
+        cursorPx === null || cursorSnapPx === null ? 'none' : s.lastSnapKind;
+      if (samePx && sameRgb && sameSnap && s.lastSnapKind === nextSnapKind) {
+        return s;
+      }
+      return {
+        cursorPx,
+        cursorRgb,
+        cursorSnapPx,
+        lastSnapKind: nextSnapKind,
+      };
+    }),
   setSelectedPinId: (selectedPinId) =>
     set((s) => ({
       selectedPinId,
@@ -3125,6 +3233,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ? new Uint8Array(state.maskBuffer)
       : createMask(img.width, img.height);
     applyBrushMask(mask, img.width, img.height, from, to, state.brushRadiusPx, erase);
+    set((s) => ({ maskBuffer: mask, maskVersion: s.maskVersion + 1 }));
+  },
+
+  applyMaskBrushSegments: (segments, erase = false, recordHistory = false) => {
+    if (segments.length === 0) return;
+    const state = get();
+    const img = state.processedImageData;
+    if (!img) return;
+    if (recordHistory) get().pushHistorySnapshot(erase ? 'Erase mask' : 'Paint mask');
+    const mask = state.maskBuffer
+      ? new Uint8Array(state.maskBuffer)
+      : createMask(img.width, img.height);
+    const radius = state.brushRadiusPx;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      applyBrushMask(mask, img.width, img.height, seg.from, seg.to, radius, erase);
+    }
     set((s) => ({ maskBuffer: mask, maskVersion: s.maskVersion + 1 }));
   },
 

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import {
   computeDatasetStats,
+  detectOutliersMad,
   differentiateDataset,
   fitCurve,
   integrateDataset,
@@ -49,6 +50,7 @@ import type {
   MeasurementKind,
   PixelPoint,
   PlotType,
+  PointOrigin,
   ProjectDocument,
   RectPx,
   RgbColor,
@@ -217,6 +219,9 @@ export interface StudioState {
   drawerHeightPx: number;
   fitModel: FitModelType;
   fitPolyDegree: number;
+  fitWeighted: boolean;
+  fitCustomFormula: string;
+  showFitBand: boolean;
   showResiduals: boolean;
   activeCurveFit: CurveFitResult | null;
   datasetFits: Record<string, CurveFitResult>;
@@ -347,11 +352,30 @@ export interface StudioState {
     result: AutoCalibrateResult,
     options?: { openPopoverIfIncomplete?: boolean },
   ) => boolean;
+  setupAllDetectedPanels: (results: AutoCalibrateResult[]) => number;
 
   // Dataset & point actions
   selectDataset: (datasetId: string) => void;
   addDataset: (name?: string) => void;
   addNextSeriesAndExtract: () => void;
+  createDerivedSeries: (
+    name: string,
+    rows: Array<{
+      x: number;
+      y: number;
+      yErrPlus?: number;
+      yErrMinus?: number;
+      xErrPlus?: number;
+      xErrMinus?: number;
+    }>,
+    options?: {
+      origin?: PointOrigin;
+      replaceActive?: boolean;
+      historyLabel?: string;
+      axisSystemId?: string;
+    },
+  ) => number;
+  autoFlagOutliers: (threshold?: number) => number;
   updateDataset: (
     datasetId: string,
     patch: Partial<Omit<Dataset, 'id' | 'points'>>,
@@ -450,6 +474,9 @@ export interface StudioState {
   setDrawerHeightPx: (height: number) => void;
   setFitModel: (model: FitModelType) => void;
   setFitPolyDegree: (degree: number) => void;
+  setFitWeighted: (weighted: boolean) => void;
+  setFitCustomFormula: (formula: string) => void;
+  setShowFitBand: (show: boolean) => void;
   setShowResiduals: (show: boolean) => void;
   recomputeActiveAnalysis: () => void;
 
@@ -679,6 +706,8 @@ function computeAnalysisBundle(
   dataset: Dataset | undefined,
   fitModel: FitModelType,
   fitPolyDegree: number,
+  fitWeighted = false,
+  fitCustomFormula = 'a * exp(-b * x) + c',
 ): {
   stats: DatasetStats | null;
   fit: CurveFitResult | null;
@@ -696,18 +725,22 @@ function computeAnalysisBundle(
   let derivative: DerivativePoint[] | null = null;
 
   const minPtsForModel =
-    fitModel === 'linear'
+    fitModel === 'linear' || fitModel === 'custom'
       ? 2
       : fitModel === 'polynomial'
         ? Math.max(2, fitPolyDegree + 1)
         : fitModel === 'exponential' || fitModel === 'power'
           ? 3
-          : 4;
+          : fitModel === 'pseudo-voigt' || fitModel === 'double-exp' || fitModel === 'damped-sine'
+            ? 5
+            : 4;
 
   if (included.length >= minPtsForModel) {
     try {
       fit = fitCurve(dataset.points, fitModel, {
         degree: fitPolyDegree,
+        weighted: fitWeighted,
+        customFormula: fitCustomFormula,
         sampleCount: 160,
       });
     } catch {
@@ -1072,6 +1105,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   drawerHeightPx: 256,
   fitModel: 'linear',
   fitPolyDegree: 2,
+  fitWeighted: false,
+  fitCustomFormula: 'a * exp(-b * x) + c',
+  showFitBand: true,
   showResiduals: false,
   activeCurveFit: null,
   datasetFits: {},
@@ -2388,6 +2424,231 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return false;
   },
 
+  setupAllDetectedPanels: (results) => {
+    const validResults = results.filter((r) => r && (r.plotBox || r.xFit || r.yFit));
+    if (validResults.length === 0) return 0;
+
+    const state = get();
+    get().pushHistorySnapshot(`Setup ${validResults.length} panels`);
+    const imgH = state.processedImageData?.height;
+
+    const builtAxes: AxisSystem[] = validResults.map((res, idx) => {
+      const ax = createDefaultAxisSystem('xy', `Panel ${idx + 1}`, undefined, imgH);
+      const proposed = res.plotBox?.proposedPins;
+      const xFit = res.xFit;
+      const yFit = res.yFit;
+      const pins: CalibrationPin[] = [];
+
+      if (xFit) {
+        pins.push(
+          { id: createId('pin'), role: 'x1', px: xFit.p1.px, py: xFit.p1.py, valX: xFit.v1, rawInputX: formatOcrPinValue(xFit.v1) },
+          { id: createId('pin'), role: 'x2', px: xFit.p2.px, py: xFit.p2.py, valX: xFit.v2, rawInputX: formatOcrPinValue(xFit.v2) },
+        );
+      } else if (proposed) {
+        pins.push(
+          { id: createId('pin'), role: 'x1', px: proposed.x1.px, py: proposed.x1.py, valX: 0, rawInputX: '0' },
+          { id: createId('pin'), role: 'x2', px: proposed.x2.px, py: proposed.x2.py, valX: 10, rawInputX: '10' },
+        );
+      }
+
+      if (yFit) {
+        pins.push(
+          { id: createId('pin'), role: 'y1', px: yFit.p1.px, py: yFit.p1.py, valY: yFit.v1, rawInputY: formatOcrPinValue(yFit.v1) },
+          { id: createId('pin'), role: 'y2', px: yFit.p2.px, py: yFit.p2.py, valY: yFit.v2, rawInputY: formatOcrPinValue(yFit.v2) },
+        );
+      } else if (proposed) {
+        pins.push(
+          { id: createId('pin'), role: 'y1', px: proposed.y1.px, py: proposed.y1.py, valY: 0, rawInputY: '0' },
+          { id: createId('pin'), role: 'y2', px: proposed.y2.px, py: proposed.y2.py, valY: 10, rawInputY: '10' },
+        );
+      }
+
+      return {
+        ...ax,
+        xScale: xFit
+          ? {
+              ...ax.xScale,
+              type: xFit.scale,
+              logNegative: xFit.scale === 'log10' ? xFit.v1 < 0 && xFit.v2 < 0 : false,
+            }
+          : ax.xScale,
+        yScale: yFit
+          ? {
+              ...ax.yScale,
+              type: yFit.scale,
+              logNegative: yFit.scale === 'log10' ? yFit.v1 < 0 && yFit.v2 < 0 : false,
+            }
+          : ax.yScale,
+        pins,
+      };
+    });
+
+    const isDefaultEmptySingle =
+      state.project.axisSystems.length === 1 &&
+      state.project.axisSystems[0]!.pins.length === 0;
+
+    const nextAxesRaw = isDefaultEmptySingle
+      ? builtAxes
+      : [...state.project.axisSystems, ...builtAxes];
+
+    const firstPanelId = builtAxes[0]!.id;
+    const nextDatasetsRaw = isDefaultEmptySingle
+      ? state.project.datasets.map((d) => ({ ...d, axisSystemId: firstPanelId }))
+      : state.project.datasets;
+
+    const solved = solveAllAndRecalibrate(
+      nextAxesRaw,
+      nextDatasetsRaw,
+      state.project.measurements,
+    );
+
+    const calibratedCount = builtAxes.filter((b) =>
+      solved.axisSystems.find((a) => a.id === b.id)?.quality.isValid,
+    ).length;
+
+    set((s) => ({
+      project: {
+        ...s.project,
+        updatedAtIso: new Date().toISOString(),
+        axisSystems: solved.axisSystems,
+        activeAxisSystemId: firstPanelId,
+        datasets: solved.datasets,
+        measurements: solved.measurements,
+      },
+      detectedPlotBoxOffer: null,
+      selectedPinId: null,
+      selectedPointId: null,
+      activeTool: 'pan',
+      activeInspectorTab: calibratedCount > 0 ? 'extract' : 'calibrate',
+      toast: {
+        text: `Created ${builtAxes.length} calibrated panels (${calibratedCount}/${builtAxes.length} verified). Switch panels anytime in Calibrate.`,
+        tone: 'verified',
+      },
+    }));
+    get().recomputeActiveAnalysis();
+    return builtAxes.length;
+  },
+
+  createDerivedSeries: (name, rows, options) => {
+    const cleanRows = rows.filter((r) => Number.isFinite(r.x) && Number.isFinite(r.y));
+    if (cleanRows.length === 0) return 0;
+
+    const state = get();
+    const axisId = options?.axisSystemId ?? state.project.activeAxisSystemId;
+    const axis =
+      state.project.axisSystems.find((a) => a.id === axisId) ?? getActiveAxis(state);
+    const origin: PointOrigin = options?.origin ?? 'interpolated';
+    const historyLabel = options?.historyLabel ?? `Create ${name}`;
+
+    const points: DigitizedPoint[] = cleanRows.map((row) => {
+      const pxPt = axis.quality.isValid
+        ? dataToPixel(axis, row.x, row.y, undefined, state.project.axisSystems)
+        : null;
+      const errPx: DigitizedPoint['errPx'] = {};
+      if (axis.quality.isValid && pxPt) {
+        if (row.yErrPlus && row.yErrPlus > 0) {
+          const top = dataToPixel(axis, row.x, row.y + row.yErrPlus, undefined, state.project.axisSystems);
+          if (top) errPx.yTopPy = top.py;
+        }
+        if (row.yErrMinus && row.yErrMinus > 0) {
+          const bot = dataToPixel(axis, row.x, row.y - row.yErrMinus, undefined, state.project.axisSystems);
+          if (bot) errPx.yBottomPy = bot.py;
+        }
+        if (row.xErrMinus && row.xErrMinus > 0) {
+          const left = dataToPixel(axis, row.x - row.xErrMinus, row.y, undefined, state.project.axisSystems);
+          if (left) errPx.xLeftPx = left.px;
+        }
+        if (row.xErrPlus && row.xErrPlus > 0) {
+          const right = dataToPixel(axis, row.x + row.xErrPlus, row.y, undefined, state.project.axisSystems);
+          if (right) errPx.xRightPx = right.px;
+        }
+      }
+      return {
+        id: createId('pt'),
+        px: pxPt?.px ?? 0,
+        py: pxPt?.py ?? 0,
+        x: row.x,
+        y: row.y,
+        yErrPlus: row.yErrPlus,
+        yErrMinus: row.yErrMinus,
+        xErrPlus: row.xErrPlus,
+        xErrMinus: row.xErrMinus,
+        errPx: Object.keys(errPx).length > 0 ? errPx : undefined,
+        origin,
+        excluded: false,
+      };
+    });
+
+    get().pushHistorySnapshot(historyLabel);
+
+    if (options?.replaceActive) {
+      const activeDs = getActiveDataset(state);
+      set((s) => ({
+        project: {
+          ...s.project,
+          updatedAtIso: new Date().toISOString(),
+          datasets: s.project.datasets.map((d) =>
+            d.id === activeDs.id ? { ...d, points } : d,
+          ),
+        },
+        selectedPointId: null,
+        selectedPointIds: [],
+      }));
+    } else {
+      const ds = createDefaultDataset(axis.id, state.project.datasets.length, name);
+      ds.points = points;
+      set((s) => ({
+        project: {
+          ...s.project,
+          updatedAtIso: new Date().toISOString(),
+          datasets: [...s.project.datasets, ds],
+          activeDatasetId: ds.id,
+        },
+        selectedPointId: null,
+        selectedPointIds: [],
+      }));
+    }
+
+    get().recomputeActiveAnalysis();
+    return points.length;
+  },
+
+  autoFlagOutliers: (threshold = 3.5) => {
+    const state = get();
+    const ds = getActiveDataset(state);
+    const outlierIds = detectOutliersMad(ds.points, threshold);
+    if (outlierIds.length === 0) {
+      get().showToast('No stray outliers found in this series.', 'info');
+      return 0;
+    }
+    const idSet = new Set(outlierIds);
+    get().pushHistorySnapshot(`Flag ${outlierIds.length} outliers`);
+    set((s) => ({
+      project: {
+        ...s.project,
+        updatedAtIso: new Date().toISOString(),
+        datasets: s.project.datasets.map((d) =>
+          d.id === ds.id
+            ? {
+                ...d,
+                points: d.points.map((p) =>
+                  idSet.has(p.id)
+                    ? { ...p, excluded: true, excludeReason: 'Auto-flagged outlier (MAD)' }
+                    : p,
+                ),
+              }
+            : d,
+        ),
+      },
+      toast: {
+        text: `Flagged ${outlierIds.length} stray ${outlierIds.length === 1 ? 'outlier' : 'outliers'} (excluded from fit & export). Press Ctrl+Z to undo.`,
+        tone: 'verified',
+      },
+    }));
+    get().recomputeActiveAnalysis();
+    return outlierIds.length;
+  },
+
   selectDataset: (datasetId) => {
     set((s) => {
       if (!s.project.datasets.some((d) => d.id === datasetId)) return s;
@@ -3462,12 +3723,32 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().recomputeActiveAnalysis();
   },
 
+  setFitWeighted: (fitWeighted) => {
+    set({ fitWeighted });
+    get().recomputeActiveAnalysis();
+  },
+
+  setFitCustomFormula: (fitCustomFormula) => {
+    set({ fitCustomFormula });
+    if (get().fitModel === 'custom') {
+      get().recomputeActiveAnalysis();
+    }
+  },
+
+  setShowFitBand: (showFitBand) => set({ showFitBand }),
+
   setShowResiduals: (showResiduals) => set({ showResiduals }),
 
   recomputeActiveAnalysis: () => {
     const state = get();
     const ds = getActiveDataset(state);
-    const analysis = computeAnalysisBundle(ds, state.fitModel, state.fitPolyDegree);
+    const analysis = computeAnalysisBundle(
+      ds,
+      state.fitModel,
+      state.fitPolyDegree,
+      state.fitWeighted,
+      state.fitCustomFormula,
+    );
     const nextFits = { ...state.datasetFits };
     if (ds) {
       if (analysis.fit) {

@@ -1,5 +1,9 @@
 import type { IOModuleContract, LoadedImagePayload, PdfDocumentHandle } from '../../types/contracts.ts';
-import { applyImageEditsToCanvas, applyImageEditsToRgba } from './imageEdits.ts';
+import {
+  applyImageEditsToCanvas,
+  applyImageEditsToRgba,
+  computeAutoContrastParams,
+} from './imageEdits.ts';
 import {
   computeSha256Hex,
   loadImageFromClipboard,
@@ -17,6 +21,7 @@ export {
   openPdfFile,
   applyImageEditsToCanvas,
   applyImageEditsToRgba,
+  computeAutoContrastParams,
   computeSha256Hex,
 };
 

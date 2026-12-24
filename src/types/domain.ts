@@ -288,7 +288,8 @@ export type PointOrigin =
   | 'auto'
   | 'interpolated'
   | 'guided-trace'
-  | 'heatmap-slice';
+  | 'heatmap-slice'
+  | 'imported';
 
 export interface BoxPlotGeometry {
   orientation: 'y' | 'x';
@@ -428,7 +429,12 @@ export type FitModelType =
   | 'power'
   | 'gaussian'
   | 'lorentzian'
-  | 'logistic';
+  | 'pseudo-voigt'
+  | 'stretched-exp'
+  | 'double-exp'
+  | 'damped-sine'
+  | 'logistic'
+  | 'custom';
 
 export interface FitParameter {
   name: string;
@@ -439,7 +445,10 @@ export interface FitParameter {
 export interface CurveFitResult {
   model: FitModelType;
   degree?: number;
+  customFormula?: string;
+  weighted?: boolean;
   equationText: string;
+  latexEquation?: string;
   parameters: FitParameter[];
   rSquared: number;
   adjRSquared: number;
@@ -450,6 +459,8 @@ export interface CurveFitResult {
   converged: boolean;
   iterations: number;
   curvePoints: Array<{ x: number; y: number }>;
+  /** Pointwise 95% confidence band around the fitted curve */
+  curveBand?: Array<{ x: number; yLow: number; yHigh: number }>;
   residuals: Array<{
     pointId: string;
     x: number;
@@ -520,6 +531,8 @@ export interface HeatmapLineProfile {
 /** Non-destructive image edit operations (WPD v5.5.1 parity + provenance) */
 export interface ImageEditState {
   rotationDeg: 0 | 90 | 180 | 270;
+  /** Optional fine straighten / deskew angle in degrees [-45, 45] */
+  fineRotationDeg?: number;
   flipH: boolean;
   flipV: boolean;
   /** Brightness offset in [-100, 100] */

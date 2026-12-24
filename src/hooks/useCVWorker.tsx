@@ -48,6 +48,7 @@ export interface CVActions {
     panelIndex?: number;
     autoApply?: boolean;
   }) => Promise<AutoCalibrateResult | null>;
+  runSetupAllPanels: () => Promise<void>;
   runFullAutoDigitize: () => Promise<void>;
   runRemoveGrid: () => Promise<void>;
   runDetectErrorBars: () => Promise<void>;
@@ -1383,6 +1384,47 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
           if (!silent) {
             useStudioStore.getState().setCvBusy(false, null);
           }
+        }
+      },
+
+      runSetupAllPanels: async () => {
+        if (!(await ensureImageSynced())) return;
+        const client = getClient();
+        const state = useStudioStore.getState();
+        const existingPanels = state.detectedPlotBoxOffer?.ocrResult?.panels ?? [];
+        state.setCvBusy(true, 'Reading axes across all panels...');
+        try {
+          const first =
+            state.detectedPlotBoxOffer?.ocrResult ??
+            (await client.autoCalibrateWithOcr(0));
+          const panelCount = Math.max(existingPanels.length, first?.panels?.length ?? 1);
+          if (panelCount <= 1) {
+            if (first) {
+              useStudioStore.getState().applyOcrCalibration(first, { openPopoverIfIncomplete: true });
+            } else {
+              useStudioStore.getState().showToast('No panels detected automatically.', 'warn');
+            }
+            return;
+          }
+
+          const allResults: AutoCalibrateResult[] = [];
+          for (let i = 0; i < panelCount; i++) {
+            useStudioStore
+              .getState()
+              .setCvBusy(true, `Calibrating panel ${i + 1} of ${panelCount}...`);
+            const res = await client.autoCalibrateWithOcr(i);
+            allResults.push(res);
+          }
+          useStudioStore.getState().setupAllDetectedPanels(allResults);
+        } catch (err) {
+          useStudioStore
+            .getState()
+            .showToast(
+              err instanceof Error ? err.message : 'Multi-panel setup failed.',
+              'error',
+            );
+        } finally {
+          useStudioStore.getState().setCvBusy(false, null);
         }
       },
 

@@ -105,7 +105,7 @@ export function CalibrateTab() {
   const isCvBusy = useStudioStore((s) => s.isCvBusy);
   const detectedPlotBoxOffer = useStudioStore((s) => s.detectedPlotBoxOffer);
 
-  const { runAutoCalibrateWithOcr } = useCVActions();
+  const { runAutoCalibrateWithOcr, runSetupAllPanels } = useCVActions();
 
   const detectedPanels = detectedPlotBoxOffer?.ocrResult?.panels ?? [];
   const selectedPanelIndex = detectedPlotBoxOffer?.selectedPanelIndex ?? 0;
@@ -196,40 +196,50 @@ export function CalibrateTab() {
                 Automatically locates axes, reads tick numbers, and detects linear or log scales.
               </p>
               {detectedPanels.length > 1 && (
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
-                    Detected panel
-                  </span>
-                  <div
-                    role="group"
-                    aria-label="Detected plot panels"
-                    className="inline-flex items-center gap-0.5 rounded-[var(--radius-pill)] bg-[var(--bg-surface)] p-0.5 ring-1 ring-[var(--border-hairline)]"
-                  >
-                    {detectedPanels.map((_, idx) => {
-                      const active = idx === selectedPanelIndex;
-                      return (
-                        <button
-                          key={idx}
-                          type="button"
-                          disabled={isCvBusy}
-                          aria-pressed={active}
-                          onClick={() =>
-                            void runAutoCalibrateWithOcr({
-                              silent: true,
-                              panelIndex: idx,
-                            })
-                          }
-                          className={`h-6 rounded-[var(--radius-pill)] px-2 text-[11px] whitespace-nowrap transition-surface ${
-                            active
-                              ? 'bg-[var(--accent)] font-semibold text-[var(--accent-ink)]'
-                              : 'font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                          }`}
-                        >
-                          Panel {idx + 1}
-                        </button>
-                      );
-                    })}
+                <div className="space-y-1.5 pt-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                      Detected panel
+                    </span>
+                    <div
+                      role="group"
+                      aria-label="Detected plot panels"
+                      className="inline-flex items-center gap-0.5 rounded-[var(--radius-pill)] bg-[var(--bg-surface)] p-0.5 ring-1 ring-[var(--border-hairline)]"
+                    >
+                      {detectedPanels.map((_, idx) => {
+                        const active = idx === selectedPanelIndex;
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            disabled={isCvBusy}
+                            aria-pressed={active}
+                            onClick={() =>
+                              void runAutoCalibrateWithOcr({
+                                silent: true,
+                                panelIndex: idx,
+                              })
+                            }
+                            className={`h-6 rounded-[var(--radius-pill)] px-2 text-[11px] whitespace-nowrap transition-surface ${
+                              active
+                                ? 'bg-[var(--accent)] font-semibold text-[var(--accent-ink)]'
+                                : 'font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                            }`}
+                          >
+                            Panel {idx + 1}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    disabled={isCvBusy}
+                    onClick={() => void runSetupAllPanels()}
+                    className="rams-btn-subtle rams-btn-sm w-full bg-[var(--bg-surface)] text-[11.5px]"
+                  >
+                    Setup all {detectedPanels.length} panels at once
+                  </button>
                 </div>
               )}
             </div>

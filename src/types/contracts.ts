@@ -384,7 +384,12 @@ export interface AnalysisModuleContract {
   fitCurve(
     points: DigitizedPoint[],
     model: FitModelType,
-    options?: { degree?: number; sampleCount?: number },
+    options?: {
+      degree?: number;
+      sampleCount?: number;
+      weighted?: boolean;
+      customFormula?: string;
+    },
   ): CurveFitResult;
   integrateDataset(points: DigitizedPoint[]): IntegrationResult;
   differentiateDataset(

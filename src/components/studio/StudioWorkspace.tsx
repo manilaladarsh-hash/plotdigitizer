@@ -24,6 +24,7 @@ import { TopFloatingBar } from './TopFloatingBar.tsx';
 import { WelcomeStage } from './WelcomeStage.tsx';
 import { ExportModal } from './modals/ExportModal.tsx';
 import { ImageEditModal } from './modals/ImageEditModal.tsx';
+import { ImportDataModal } from './modals/ImportDataModal.tsx';
 import { PdfCropModal } from './modals/PdfCropModal.tsx';
 import { SamplePickerModal } from './modals/SamplePickerModal.tsx';
 import { ShortcutSheet } from './modals/ShortcutSheet.tsx';
@@ -131,7 +132,7 @@ function StudioWorkspaceInner(): JSX.Element {
   const isCvBusy = useStudioStore((s) => s.isCvBusy);
   const cvStatusMessage = useStudioStore((s) => s.cvStatusMessage);
 
-  const { runAutoCalibrateWithOcr, runFullAutoDigitize } = useCVActions();
+  const { runAutoCalibrateWithOcr, runFullAutoDigitize, runSetupAllPanels } = useCVActions();
   const ingestFile = useFileIngestion();
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const dragDepthRef = useRef(0);
@@ -389,6 +390,16 @@ function StudioWorkspaceInner(): JSX.Element {
                 >
                   Apply axes
                 </button>
+                {offerPanels.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={isCvBusy}
+                    onClick={() => void runSetupAllPanels()}
+                    className="rams-btn-subtle rams-btn-sm rounded-[var(--radius-pill)] px-2.5"
+                  >
+                    Setup all {offerPanels.length} panels
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -458,6 +469,16 @@ function StudioWorkspaceInner(): JSX.Element {
                 >
                   Apply 4 pins
                 </button>
+                {offerPanels.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={isCvBusy}
+                    onClick={() => void runSetupAllPanels()}
+                    className="rams-btn-subtle rams-btn-sm rounded-[var(--radius-pill)] px-2.5"
+                  >
+                    Setup all {offerPanels.length}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -586,6 +607,7 @@ function StudioWorkspaceInner(): JSX.Element {
       )}
       {activeModal === 'samples' && <SamplePickerModal />}
       {activeModal === 'imageEdits' && <ImageEditModal />}
+      {activeModal === 'importData' && <ImportDataModal />}
       {activeModal === 'shortcuts' && <ShortcutSheet />}
     </div>
   );

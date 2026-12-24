@@ -46,6 +46,7 @@ export type StudioModal =
   | 'shortcuts'
   | 'imageEdits'
   | 'samples'
+  | 'importData'
   | null;
 
 export interface SeriesStylePreset {
@@ -258,6 +259,7 @@ export function getPinShortLabel(pin: CalibrationPin, index: number): string {
 
 export const DEFAULT_IMAGE_EDITS: ImageEditState = {
   rotationDeg: 0,
+  fineRotationDeg: 0,
   flipH: false,
   flipV: false,
   brightness: 0,

@@ -12,6 +12,11 @@
 import type { PixelPoint, RgbColor } from '../../types/domain.ts';
 import type { ExtractedCandidatePoint, GuidedTraceResult } from '../../types/worker.ts';
 import { rgbBytesToLabInto, rgbToLab } from './colorSpace.ts';
+import {
+  getSyncedWasmEngine,
+  isWasmReady,
+  wasm_zhang_suen_thin,
+} from '../../wasm/bridge.ts';
 
 const DX8 = [0, 1, 1, 1, 0, -1, -1, -1] as const;
 const DY8 = [-1, -1, 0, 1, 1, 1, 0, -1] as const;
@@ -22,6 +27,19 @@ function zhangSuenThinCore(
   width: number,
   height: number,
 ): { out: Uint8Array; active: Int32Array; activeCount: number } {
+  if (isWasmReady() && width >= 3 && height >= 3) {
+    const out = wasm_zhang_suen_thin(binary, width, height);
+    let activeCount = 0;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i]! !== 0) activeCount++;
+    }
+    const active = new Int32Array(activeCount);
+    let p = 0;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i]! !== 0) active[p++] = i;
+    }
+    return { out, active, activeCount };
+  }
   const out = new Uint8Array(binary);
   if (width < 3 || height < 3) {
     return { out, active: new Int32Array(0), activeCount: 0 };
@@ -1384,6 +1402,44 @@ export function guidedTraceSync(
       resampledPoints: [waypoints[0]!],
       totalLengthPx: 0,
     };
+  }
+
+  // Zero-copy Rust/WASM 8-connected perceptual A* guided tracer
+  const wasmEngine = getSyncedWasmEngine(rgba, width, height);
+  if (wasmEngine) {
+    const flatWp = new Float64Array(waypoints.length * 2);
+    for (let i = 0; i < waypoints.length; i++) {
+      flatWp[i * 2] = waypoints[i]!.px;
+      flatWp[i * 2 + 1] = waypoints[i]!.py;
+    }
+    const packed = wasmEngine.guided_trace(
+      flatWp,
+      targetColor.r & 255,
+      targetColor.g & 255,
+      targetColor.b & 255,
+      bgColor.r & 255,
+      bgColor.g & 255,
+      bgColor.b & 255,
+      Math.max(1, stepPx),
+      searchRadiusPx,
+    );
+    if (packed.length >= 3) {
+      const rawLen = Math.round(packed[0]!);
+      const resLen = Math.round(packed[1]!);
+      const totalLengthPx = packed[2]!;
+      const rawPath: PixelPoint[] = new Array(rawLen);
+      let off = 3;
+      for (let i = 0; i < rawLen; i++) {
+        rawPath[i] = { px: packed[off]!, py: packed[off + 1]! };
+        off += 2;
+      }
+      const resampledPoints: PixelPoint[] = new Array(resLen);
+      for (let i = 0; i < resLen; i++) {
+        resampledPoints[i] = { px: packed[off]!, py: packed[off + 1]! };
+        off += 2;
+      }
+      return { rawPath, resampledPoints, totalLengthPx };
+    }
   }
 
   const fgLab = rgbToLab(targetColor);

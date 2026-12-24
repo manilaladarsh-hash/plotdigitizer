@@ -9,6 +9,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "build:wasm": "cargo build --manifest-path crates/plotdigitizer-core/Cargo.toml --release --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir src/wasm/pkg crates/plotdigitizer-core/target/wasm32-unknown-unknown/release/plotdigitizer_core.wasm",
+    "test:rust": "cargo test --manifest-path crates/plotdigitizer-core/Cargo.toml --release",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test"

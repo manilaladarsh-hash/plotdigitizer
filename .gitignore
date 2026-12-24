@@ -9,6 +9,8 @@ dist-ssr/
 build/
 .vite/
 *.local
+target/
+crates/*/target/
 
 # Reverse-engineering local capture artifacts (keep repo strictly original source)
 re-evidence/

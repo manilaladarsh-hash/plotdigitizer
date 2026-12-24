@@ -14,6 +14,7 @@ import type {
   RgbColor,
 } from '../../types/domain.ts';
 import type { PaletteSwatch } from '../../types/worker.ts';
+import { getSyncedWasmEngine } from '../../wasm/bridge.ts';
 
 /** Precomputed 256-entry sRGB [0..255] -> linear light [0..1] LUT */
 export const SRGB_TO_LINEAR = new Float64Array(256);
@@ -1165,9 +1166,6 @@ export function extractPaletteSync(
     return { swatches: [], backgroundRgb: { r: 255, g: 255, b: 255 } };
   }
 
-  const backgroundRgb = estimateBackgroundRgb(rgba, width, height);
-  const bgLab = rgbToLab(backgroundRgb);
-
   let useMask = false;
   if (mask && mask.length === total) {
     for (let i = 0; i < total; i++) {
@@ -1177,6 +1175,48 @@ export function extractPaletteSync(
       }
     }
   }
+
+  // Rust/WASM accelerated palette extractor (zero RGBA copy after initial image sync)
+  const wasmEngine = getSyncedWasmEngine(rgba, width, height);
+  if (wasmEngine) {
+    if (useMask && mask) {
+      wasmEngine.set_mask(mask);
+    } else {
+      wasmEngine.clear_mask();
+    }
+    const packed = wasmEngine.extract_palette(useMask, Math.max(1, maxColors));
+    if (packed.length >= 4) {
+      const backgroundRgb: RgbColor = {
+        r: Math.round(packed[0]!),
+        g: Math.round(packed[1]!),
+        b: Math.round(packed[2]!),
+      };
+      const count = Math.round(packed[3]!);
+      const swatches: PaletteSwatch[] = new Array(count);
+      for (let i = 0; i < count; i++) {
+        const base = 4 + i * 6;
+        const rgb: RgbColor = {
+          r: Math.round(packed[base]!),
+          g: Math.round(packed[base + 1]!),
+          b: Math.round(packed[base + 2]!),
+        };
+        const roleId = Math.round(packed[base + 4]!);
+        const role: PaletteSwatch['role'] =
+          roleId === 0 ? 'chromatic' : roleId === 1 ? 'neutral' : 'background';
+        swatches[i] = {
+          rgb,
+          hex: rgbToHex(rgb),
+          pixelCount: Math.round(packed[base + 3]!),
+          role,
+          suggestedDeltaE: Math.round(packed[base + 5]!),
+        };
+      }
+      return { swatches, backgroundRgb };
+    }
+  }
+
+  const backgroundRgb = estimateBackgroundRgb(rgba, width, height);
+  const bgLab = rgbToLab(backgroundRgb);
 
   // Reuse 5-bit per channel RGB quantization histogram (zero 917KB allocs, clears only touched bins)
   let touchedCount = 0;

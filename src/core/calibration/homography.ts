@@ -8,6 +8,7 @@
  */
 
 import type { Matrix3x3, PixelPoint } from '../../types/domain.ts';
+import { isWasmReady, wasm_invert_3x3 } from '../../wasm/bridge.ts';
 
 export interface HomographySolveResult {
   H: Matrix3x3;
@@ -39,6 +40,17 @@ export function multiply3x3(A: Matrix3x3, B: Matrix3x3): Matrix3x3 {
  * remain full float64 precision and are never falsely rejected as singular.
  */
 export function invert3x3(M: Matrix3x3): Matrix3x3 | null {
+  if (isWasmReady()) {
+    const inv = wasm_invert_3x3(new Float64Array(M));
+    if (inv.length === 9) {
+      return [
+        inv[0]!, inv[1]!, inv[2]!,
+        inv[3]!, inv[4]!, inv[5]!,
+        inv[6]!, inv[7]!, inv[8]!,
+      ];
+    }
+    return null;
+  }
   for (let i = 0; i < 9; i++) {
     if (!Number.isFinite(M[i]!)) return null;
   }

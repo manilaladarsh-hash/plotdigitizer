@@ -32,6 +32,17 @@ import {
   offsetPolygon,
 } from './maskOps.ts';
 import { traceSkeletonCurves } from './skeletonTracer.ts';
+import {
+  getSyncedWasmEngine,
+  isWasmReady,
+  metricToId,
+  packSwatchesRgb,
+  wasm_compute_exact_edt_2d,
+} from '../../wasm/bridge.ts';
+
+const EMPTY_CLIP_MASK = new Uint8Array(0);
+let lastUploadedClipRef: Uint8Array | null = null;
+let lastUploadedClipEngineFp = -1;
 
 interface SegmentedField {
   fgMask: Uint8Array;
@@ -108,21 +119,25 @@ function ensureBlobPool(total: number): void {
   }
 }
 
-/** Build foreground binary mask + continuous color confidence weights with ROI & plot-box clipping */
-function segmentForeground(
+/**
+ * Resolve cached plot-box clipping mask, ROI scan bounds, and combined user+plot clip mask.
+ */
+function resolveScanRoi(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   userMask: Uint8Array | null,
   params: ExtractionParams,
   plotBoxPolygon?: PixelPoint[],
-): SegmentedField {
+): {
+  roiClipMask: Uint8Array | null;
+  skipMaskCheck: boolean;
+  scanX0: number;
+  scanX1: number;
+  scanY0: number;
+  scanY1: number;
+} {
   const total = width * height;
-  ensureSegPool(total);
-  const fgMask = _segFgMask;
-  const weights = _segWeights;
-  const distances = _segDistances;
-
   const hasUserMask = hasActiveMaskPixels(userMask) && userMask!.length === total;
 
   let plotMaskEntry: CachedPlotMaskEntry | null = null;
@@ -160,7 +175,6 @@ function segmentForeground(
         if (pt.py > pMaxY) pMaxY = pt.py;
       }
 
-      // Check whether plotBoxPolygon is a flat axis-aligned rectangle (affine XY plot).
       let usedExpandedSpineBox = false;
       let simpleBoxMinX = 0;
       let simpleBoxMaxX = width - 1;
@@ -235,8 +249,6 @@ function segmentForeground(
         simpleBoxMaxY = Math.min(height - 1, Math.ceil(qMaxY));
       }
 
-      // Automatically detect bordered legend boxes strictly inside the plot frame and zero them
-      // out (with 2px safety margin) so legend symbols never pollute extracted curves or dots.
       let legendCount = 0;
       if (legendSearchRect.width >= 70 && legendSearchRect.height >= 55) {
         const legendBoxes = detectLegendBoxesSync(rgba, width, height, legendSearchRect);
@@ -279,11 +291,10 @@ function segmentForeground(
   }
 
   const plotMask = plotMaskEntry ? plotMaskEntry.mask : null;
-
-  let scanX0 = plotMaskEntry ? plotMaskEntry.minX : 0;
-  let scanX1 = plotMaskEntry ? plotMaskEntry.maxX : width - 1;
-  let scanY0 = plotMaskEntry ? plotMaskEntry.minY : 0;
-  let scanY1 = plotMaskEntry ? plotMaskEntry.maxY : height - 1;
+  const scanX0 = plotMaskEntry ? plotMaskEntry.minX : 0;
+  const scanX1 = plotMaskEntry ? plotMaskEntry.maxX : width - 1;
+  const scanY0 = plotMaskEntry ? plotMaskEntry.minY : 0;
+  const scanY1 = plotMaskEntry ? plotMaskEntry.maxY : height - 1;
 
   let roiClipMask: Uint8Array | null = null;
   if (hasUserMask && plotMask) {
@@ -303,6 +314,34 @@ function segmentForeground(
     roiClipMask = plotMask;
   }
 
+  const skipMaskCheck = !hasUserMask && (!plotMaskEntry || plotMaskEntry.isSimpleRect);
+  return { roiClipMask, skipMaskCheck, scanX0, scanX1, scanY0, scanY1 };
+}
+
+/** Build foreground binary mask + continuous color confidence weights with ROI & plot-box clipping */
+function segmentForeground(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  userMask: Uint8Array | null,
+  params: ExtractionParams,
+  plotBoxPolygon?: PixelPoint[],
+): SegmentedField {
+  const total = width * height;
+  ensureSegPool(total);
+  const fgMask = _segFgMask;
+  const weights = _segWeights;
+  const distances = _segDistances;
+
+  const { roiClipMask, skipMaskCheck, scanX0, scanX1, scanY0, scanY1 } = resolveScanRoi(
+    rgba,
+    width,
+    height,
+    userMask,
+    params,
+    plotBoxPolygon,
+  );
+
   const compiled = compileColorFilter(params.colorFilter);
   const binDec = compiled._binDecision;
   const isFgMode = params.colorFilter.mode === 'foreground';
@@ -316,7 +355,6 @@ function segmentForeground(
   let fgMinY = height;
   let fgMaxY = -1;
 
-  const skipMaskCheck = !hasUserMask && (!plotMaskEntry || plotMaskEntry.isSimpleRect);
   const useUint32FastPath = IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0;
 
   let lastRejectPx32 = -1;
@@ -1387,6 +1425,9 @@ function edt1d(
  * Returns Float32Array where `dt[i]` is the exact Euclidean distance to the nearest `0` pixel.
  */
 function computeExactEdt2d(binary: Uint8Array, lw: number, lh: number): Float32Array {
+  if (isWasmReady() && lw > 0 && lh > 0) {
+    return wasm_compute_exact_edt_2d(binary, lw, lh);
+  }
   const INF = 1e12;
   const maxDim = Math.max(lw, lh);
   const f = new Float64Array(maxDim);
@@ -3488,6 +3529,73 @@ export function runExtractionSync(
   if (params.algorithm === 'pie-wedges') {
     const points = extractPieWedges(rgba, width, height, params, axisSystem);
     return { points, matchedPixelCount: points.length, warnings };
+  }
+
+  // Zero-copy Rust/WASM fast path for x-step, y-step, and averaging-window (pixel stepping)
+  if (
+    params.stepUnit !== 'data' &&
+    (params.algorithm === 'x-step' ||
+      params.algorithm === 'y-step' ||
+      params.algorithm === 'averaging-window')
+  ) {
+    const wasmEngine = getSyncedWasmEngine(rgba, width, height);
+    if (wasmEngine && params.colorFilter.swatches.length > 0) {
+      const { roiClipMask, skipMaskCheck, scanX0, scanX1, scanY0, scanY1 } = resolveScanRoi(
+        rgba,
+        width,
+        height,
+        mask,
+        params,
+        plotBoxPolygon,
+      );
+      const algoId =
+        params.algorithm === 'x-step' ? 0 : params.algorithm === 'y-step' ? 1 : 2;
+      const mergeGap = Math.max(2, Math.round(params.algorithm === 'x-step' ? params.dyPx : params.dxPx));
+      const useClip = !skipMaskCheck && roiClipMask !== null;
+      if (useClip) {
+        const engFp = wasmEngine.fingerprint();
+        if (lastUploadedClipRef !== roiClipMask || lastUploadedClipEngineFp !== engFp) {
+          wasmEngine.set_clip_mask(roiClipMask);
+          lastUploadedClipRef = roiClipMask;
+          lastUploadedClipEngineFp = engFp;
+        }
+      }
+      const packed = wasmEngine.segment_and_extract_cached(
+        algoId,
+        useClip,
+        scanX0,
+        scanX1,
+        scanY0,
+        scanY1,
+        metricToId(params.colorFilter.metric),
+        params.colorFilter.mode === 'foreground',
+        params.colorFilter.threshold,
+        packSwatchesRgb(params.colorFilter.swatches),
+        params.dxPx,
+        params.dyPx,
+        mergeGap,
+      );
+      void EMPTY_CLIP_MASK;
+      const matchedPixelCount = packed.length > 0 ? Math.round(packed[0]!) : 0;
+      if (matchedPixelCount === 0) {
+        warnings.push(
+          'No pixels matched the current color filter and mask. Increase threshold or adjust swatches.',
+        );
+        return { points: [], matchedPixelCount: 0, warnings };
+      }
+      const ptCount = Math.floor((packed.length - 1) / 3);
+      const points: ExtractedCandidatePoint[] = new Array(ptCount);
+      for (let i = 0; i < ptCount; i++) {
+        const base = 1 + i * 3;
+        points[i] = {
+          px: packed[base]!,
+          py: packed[base + 1]!,
+          origin: 'auto',
+          confidenceDeltaE: packed[base + 2]!,
+        };
+      }
+      return { points, matchedPixelCount, warnings };
+    }
   }
 
   const field = segmentForeground(

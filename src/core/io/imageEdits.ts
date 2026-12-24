@@ -1,4 +1,10 @@
 import type { ImageEditState, PixelPoint, RectPx } from '../../types/domain.ts';
+import {
+  isWasmReady,
+  wasm_apply_tone_adjustments,
+  wasm_rotate_fine_rgba,
+  wasm_warp_perspective_quad,
+} from '../../wasm/bridge.ts';
 
 export interface RgbaBuffer {
   data: Uint8ClampedArray;
@@ -79,6 +85,32 @@ function warpPerspectiveQuad(
   src: RgbaBuffer,
   quad: readonly [PixelPoint, PixelPoint, PixelPoint, PixelPoint],
 ): RgbaBuffer {
+  if (isWasmReady()) {
+    const q = new Float64Array([
+      quad[0].px, quad[0].py,
+      quad[1].px, quad[1].py,
+      quad[2].px, quad[2].py,
+      quad[3].px, quad[3].py,
+    ]);
+    const packed = wasm_warp_perspective_quad(
+      new Uint8Array(src.data.buffer, src.data.byteOffset, src.data.byteLength),
+      src.width,
+      src.height,
+      q,
+    );
+    if (packed.length >= 8) {
+      const view = new DataView(packed.buffer, packed.byteOffset, 8);
+      const outW = view.getUint32(0, true);
+      const outH = view.getUint32(4, true);
+      if (outW > 0 && outH > 0 && packed.length >= 8 + outW * outH * 4) {
+        return {
+          data: new Uint8ClampedArray(packed.slice(8)),
+          width: outW,
+          height: outH,
+        };
+      }
+    }
+  }
   const [tl, tr, br, bl] = quad;
   const dist = (a: PixelPoint, b: PixelPoint) => Math.hypot(b.px - a.px, b.py - a.py);
   const outW = Math.max(2, Math.round(0.5 * (dist(tl, tr) + dist(bl, br))));
@@ -237,6 +269,21 @@ function applyPixelToneAdjustments(buf: RgbaBuffer, edits: ImageEditState): Rgba
     edits.brightness !== 0 || edits.contrast !== 0 || edits.grayscale || edits.invert;
   if (!hasTone) return buf;
 
+  if (isWasmReady()) {
+    const out = wasm_apply_tone_adjustments(
+      new Uint8Array(buf.data.buffer, buf.data.byteOffset, buf.data.byteLength),
+      edits.brightness,
+      edits.contrast,
+      edits.grayscale,
+      edits.invert,
+    );
+    return {
+      data: new Uint8ClampedArray(out.buffer, out.byteOffset, out.byteLength),
+      width: buf.width,
+      height: buf.height,
+    };
+  }
+
   const data = buf.data;
   const bOff = Math.max(-100, Math.min(100, edits.brightness)) * 2.55;
   const cVal = Math.max(-100, Math.min(100, edits.contrast)) * 2.55;
@@ -306,6 +353,20 @@ function estimateBorderPaperRgb(src: RgbaBuffer): [number, number, number] {
 function rotateFineRgba(src: RgbaBuffer, angleDeg: number): RgbaBuffer {
   const clamped = Math.max(-45, Math.min(45, angleDeg));
   if (!Number.isFinite(clamped) || Math.abs(clamped) < 1e-3) return src;
+
+  if (isWasmReady()) {
+    const out = wasm_rotate_fine_rgba(
+      new Uint8Array(src.data.buffer, src.data.byteOffset, src.data.byteLength),
+      src.width,
+      src.height,
+      clamped,
+    );
+    return {
+      data: new Uint8ClampedArray(out.buffer, out.byteOffset, out.byteLength),
+      width: src.width,
+      height: src.height,
+    };
+  }
 
   const { data: sData, width: w, height: h } = src;
   const out = new Uint8ClampedArray(w * h * 4);

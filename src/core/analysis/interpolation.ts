@@ -1,3 +1,5 @@
+import { isWasmReady, wasm_pchip_eval } from '../../wasm/bridge.ts';
+
 export interface XYPoint {
   x: number;
   y: number;
@@ -192,6 +194,20 @@ export function interpolateCurve(
   }
 
   if (method === 'pchip') {
+    if (isWasmReady()) {
+      const xs = new Float64Array(n);
+      const ys = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        xs[i] = knots[i]!.x;
+        ys[i] = knots[i]!.y;
+      }
+      const qArr = new Float64Array(queryX);
+      const evaluated = wasm_pchip_eval(xs, ys, qArr);
+      return queryX.map((qx, idx) => ({
+        x: qx,
+        y: qx === xFirst ? yFirst : qx === xLast ? yLast : evaluated[idx]!,
+      }));
+    }
     const slopes = computePchipSlopes(knots);
     return queryX.map((qx) => {
       if (qx === xFirst) return { x: qx, y: yFirst };

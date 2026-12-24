@@ -5,6 +5,7 @@
  */
 
 import type { CVWorkerRequest, CVWorkerResponse } from '../types/worker.ts';
+import { initWasmAsync, preloadWasmImage } from '../wasm/bridge.ts';
 import {
   autoCalibrateWithOcrSync,
   calibrateColorbarSync,
@@ -31,6 +32,18 @@ let cachedWidth = 0;
 let cachedHeight = 0;
 let cachedMask: Uint8Array | null = null;
 
+// Boot compiled Rust/WASM engine once at worker startup; buffer any messages arriving during ~3ms init
+let wasmInitialized = false;
+const pendingMessages: MessageEvent<CVWorkerRequest>[] = [];
+const wasmBootPromise = initWasmAsync().finally(() => {
+  wasmInitialized = true;
+  while (pendingMessages.length > 0) {
+    const next = pendingMessages.shift()!;
+    handleWorkerRequest(next);
+  }
+});
+void wasmBootPromise;
+
 function requireImage(): { rgba: Uint8ClampedArray; width: number; height: number } {
   if (!cachedRgba || cachedWidth <= 0 || cachedHeight <= 0) {
     throw new Error('No image loaded in CV worker. Call SET_IMAGE first.');
@@ -47,6 +60,14 @@ function respond(msg: CVWorkerResponse, transfer?: Transferable[]): void {
 }
 
 workerScope.onmessage = (event: MessageEvent<CVWorkerRequest>): void => {
+  if (!wasmInitialized) {
+    pendingMessages.push(event);
+    return;
+  }
+  handleWorkerRequest(event);
+};
+
+function handleWorkerRequest(event: MessageEvent<CVWorkerRequest>): void {
   const req = event.data;
   const t0 = performance.now();
 
@@ -57,6 +78,8 @@ workerScope.onmessage = (event: MessageEvent<CVWorkerRequest>): void => {
         cachedWidth = req.width;
         cachedHeight = req.height;
         cachedMask = null;
+        // Upload RGBA once into persistent Rust/WASM linear memory (zero per-call copies)
+        preloadWasmImage(cachedRgba, cachedWidth, cachedHeight);
         respond({
           type: 'ACK',
           jobId: req.jobId,

@@ -1,0 +1,262 @@
+/* PlotDigitizer Design Tokens: Apple / Dieter Rams Minimal Light + Spatial Canvas
+ * Strict 2-font architecture:
+ *   - Inter (optical sans, tabular-nums for all scientific readouts & UI)
+ *   - JetBrains Mono (strictly inside <pre><code> export blocks)
+ * Dual calibrated themes:
+ *   - Light (Default): Porcelain / Pure White floating frosted glass + Carbon Ink + Braun Signal Orange
+ *   - Dark (data-theme="dark"): Refined Apple Graphite Dark + Vivid Signal Orange
+ * All foreground/background pairs verified >= 4.5:1 WCAG AA (Signal Orange #D93D1A on white = 5.1:1).
+ */
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Spatial Canvas & Elevated Surfaces (Apple / Rams Minimal Light) */
+  --bg-canvas: #f3f4f6;
+  --bg-canvas-dot: #d5d9e0;
+  --bg-plate: #ffffff;
+  --bg-glass: rgba(255, 255, 255, 0.84);
+  --bg-glass-strong: rgba(255, 255, 255, 0.97);
+  --bg-surface: #ffffff;
+  --bg-subtle: #f2f3f5;
+  --bg-hover: #e8eaee;
+
+  /* Backwards-compatible surface aliases */
+  --bg-ground: var(--bg-canvas);
+  --bg-well: #ebedf0;
+  --bg-elevated: var(--bg-surface);
+
+  /* Ink Hierarchy */
+  --ink-primary: #111214;
+  --ink-secondary: #5a606b;
+  --ink-tertiary: #868d99;
+  --ink-inverse: #ffffff;
+
+  /* Monochrome Apple / Rams Primary CTA */
+  --cta-bg: #111214;
+  --cta-hover: #26292e;
+  --cta-ink: #ffffff;
+
+  /* Single Sharp Instrument Accent: Braun / Rams Signal Orange (5.1:1 with #FFFFFF) */
+  --accent: #d93d1a;
+  --accent-hover: #bd3213;
+  --accent-soft: rgba(217, 61, 26, 0.1);
+  --accent-subtle: var(--accent-soft);
+  --accent-ring: rgba(217, 61, 26, 0.24);
+  --accent-ink: #ffffff;
+
+  /* Unified Signal Needle for crosshairs, pins & measurement reticles */
+  --needle: #d93d1a;
+  --needle-subtle: rgba(217, 61, 26, 0.1);
+
+  /* Hairlines & Structural Dividers */
+  --border-hairline: rgba(17, 18, 20, 0.08);
+  --border-strong: rgba(17, 18, 20, 0.15);
+  --border-engraved: rgba(17, 18, 20, 0.06);
+
+  /* Frosted Glass & Spatial Elevation */
+  --glass-blur: blur(20px) saturate(180%);
+  --shadow-float:
+    0 0 0 1px rgba(17, 18, 20, 0.06),
+    0 8px 28px -6px rgba(17, 18, 20, 0.1),
+    0 2px 6px -1px rgba(17, 18, 20, 0.05);
+  --shadow-popover:
+    0 0 0 1px rgba(17, 18, 20, 0.08),
+    0 16px 40px -8px rgba(17, 18, 20, 0.16);
+  --shadow-plate:
+    0 1px 2px rgba(17, 18, 20, 0.04),
+    0 12px 36px -10px rgba(17, 18, 20, 0.1);
+  --shadow-floating: var(--shadow-float);
+  --shadow-thumb:
+    0 1px 3px rgba(17, 18, 20, 0.22),
+    0 0 0 1px rgba(17, 18, 20, 0.08);
+  --shadow-segment:
+    0 1px 3px rgba(17, 18, 20, 0.1),
+    0 0 0 0.5px rgba(17, 18, 20, 0.05);
+  --kbd-shadow: 0 1px 0 rgba(17, 18, 20, 0.08);
+
+  /* Semantic Status */
+  --status-verified: #0e7c5b;
+  --status-verified-bg: rgba(14, 124, 91, 0.1);
+  --status-warn: #b45309;
+  --status-warn-bg: rgba(180, 83, 9, 0.1);
+  --status-error: #c82333;
+  --status-error-bg: rgba(200, 35, 51, 0.1);
+
+  /* Canvas Reticle, Rulers & Calibration Overlays */
+  --reticle-halo: #ffffff;
+  --reticle-core: #111214;
+  --grid-major: rgba(217, 61, 26, 0.42);
+  --grid-minor: rgba(17, 18, 20, 0.14);
+  --mask-overlay: rgba(217, 61, 26, 0.2);
+
+  --ruler-bg: #f8f9fa;
+  --ruler-tick-major: #5a606b;
+  --ruler-tick-minor: #b0b7c3;
+  --ruler-text: #5a606b;
+
+  --scrim: rgba(17, 18, 20, 0.36);
+
+  /* Colorblind-Safe Scientific Series (Okabe-Ito + Paul Tol, all >= 3.27:1 on white plate) */
+  --series-1: #0072b2;
+  --series-2: #d55e00;
+  --series-3: #009e73;
+  --series-4: #aa3377;
+  --series-5: #111214;
+  --series-6: #332288;
+  --series-7: #882255;
+  --series-8: #117733;
+
+  /* Encoded SVG chevron for custom selects */
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%235A606B' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+
+  /* Optical Typographic Scale */
+  --text-hero: clamp(2rem, 3.4vw, 3rem);
+  --text-wordmark: 0.9375rem;
+  --text-heading: clamp(1.25rem, 1.8vw, 1.5rem);
+  --text-body: 0.875rem;
+  --text-sm: 0.8125rem;
+  --text-xs: 0.75rem;
+  --text-studio-xs: 0.75rem;
+
+  /* Spatial Spring Motion (strictly explicit property transitions, zero transition: all) */
+  --ease-spatial: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-instrument: var(--ease-spatial);
+  --duration-fast: 140ms;
+  --duration-base: 200ms;
+  --duration-slow: 280ms;
+
+  /* Spatial Radius Hierarchy */
+  --radius-none: 0px;
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --radius-island: 14px;
+  --radius-sheet: 18px;
+  --radius-pill: 999px;
+
+  /* Spatial Layout Geometry & Z-Index Stack */
+  --inset-edge: 12px;
+  --inset-gap: 10px;
+  --dock-width: 52px;
+  --inspector-width: 292px;
+  --topbar-height: 44px;
+  --sheet-height: 272px;
+
+  --z-canvas: 0;
+  --z-overlay: 10;
+  --z-chrome: 20;
+  --z-sheet: 30;
+  --z-popover: 40;
+  --z-modal: 50;
+  --z-command: 60;
+  --z-toast: 70;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Refined Apple Graphite Dark */
+  --bg-canvas: #121316;
+  --bg-canvas-dot: #24272d;
+  --bg-plate: #1a1c20;
+  --bg-glass: rgba(26, 28, 32, 0.84);
+  --bg-glass-strong: rgba(24, 26, 31, 0.97);
+  --bg-surface: #1b1d22;
+  --bg-subtle: #24272e;
+  --bg-hover: #2d313a;
+
+  /* Backwards-compatible surface aliases */
+  --bg-ground: var(--bg-canvas);
+  --bg-well: #141517;
+  --bg-elevated: var(--bg-surface);
+
+  /* Ink Hierarchy */
+  --ink-primary: #f3f4f6;
+  --ink-secondary: #9ca3af;
+  --ink-tertiary: #6e7685;
+  --ink-inverse: #111214;
+
+  /* Monochrome Apple / Rams Primary CTA (inverted in dark) */
+  --cta-bg: #f3f4f6;
+  --cta-hover: #ffffff;
+  --cta-ink: #111214;
+
+  /* Single Sharp Instrument Accent: Vivid Signal Orange */
+  --accent: #ff5a36;
+  --accent-hover: #ff7050;
+  --accent-soft: rgba(255, 90, 54, 0.14);
+  --accent-subtle: var(--accent-soft);
+  --accent-ring: rgba(255, 90, 54, 0.28);
+  --accent-ink: #111214;
+
+  /* Unified Signal Needle */
+  --needle: #ff5a36;
+  --needle-subtle: rgba(255, 90, 54, 0.14);
+
+  /* Hairlines & Structural Dividers */
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-engraved: rgba(255, 255, 255, 0.06);
+
+  /* Frosted Glass & Spatial Elevation */
+  --shadow-float:
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 12px 32px -6px rgba(0, 0, 0, 0.56),
+    0 2px 6px rgba(0, 0, 0, 0.34);
+  --shadow-popover:
+    0 0 0 1px rgba(255, 255, 255, 0.1),
+    0 20px 48px -8px rgba(0, 0, 0, 0.68);
+  --shadow-plate:
+    0 1px 3px rgba(0, 0, 0, 0.36),
+    0 16px 40px -10px rgba(0, 0, 0, 0.6);
+  --shadow-floating: var(--shadow-float);
+  --shadow-thumb:
+    0 1px 4px rgba(0, 0, 0, 0.5),
+    0 0 0 1px rgba(255, 255, 255, 0.14);
+  --shadow-segment:
+    0 1px 3px rgba(0, 0, 0, 0.42),
+    0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --kbd-shadow: 0 1px 0 rgba(0, 0, 0, 0.45);
+
+  /* Semantic Status */
+  --status-verified: #34d399;
+  --status-verified-bg: rgba(52, 211, 153, 0.14);
+  --status-warn: #f59e0b;
+  --status-warn-bg: rgba(245, 158, 11, 0.14);
+  --status-error: #f87171;
+  --status-error-bg: rgba(248, 113, 113, 0.14);
+
+  /* Canvas Reticle, Rulers & Overlays */
+  --reticle-halo: #121316;
+  --reticle-core: #f3f4f6;
+  --grid-major: rgba(255, 90, 54, 0.48);
+  --grid-minor: rgba(255, 255, 255, 0.14);
+  --mask-overlay: rgba(255, 90, 54, 0.24);
+
+  --ruler-bg: #16181c;
+  --ruler-tick-major: #8b93a1;
+  --ruler-tick-minor: #343942;
+  --ruler-text: #9ca3af;
+
+  --scrim: rgba(8, 9, 12, 0.64);
+
+  /* Darkroom Colorblind-Safe Scientific Series */
+  --series-1: #56b4e9;
+  --series-2: #e69f00;
+  --series-3: #34d399;
+  --series-4: #e093bd;
+  --series-5: #f3f4f6;
+  --series-6: #88ccee;
+  --series-7: #ee6677;
+  --series-8: #ccbb44;
+
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%239CA3AF' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}

@@ -236,6 +236,37 @@ export function getAxisBounds(
   }
 }
 
+/** Project data-space measurements and uncertainty endpoints without changing their values. */
+export function projectDataPoint(
+  pt: DigitizedPoint,
+  axis: AxisSystem,
+  allAxes?: AxisSystem[],
+): DigitizedPoint {
+  const project = (x: number, y: number) =>
+    dataToPixel(axis, x, y, pt.z ?? undefined, allAxes);
+  const pixel = axis.quality.isValid ? project(pt.x, pt.y) : null;
+  if (!pixel) return { ...pt, px: 0, py: 0, errPx: undefined };
+
+  const errPx: NonNullable<DigitizedPoint['errPx']> = {};
+  if (pt.yErrPlus && pt.yErrPlus > 0) {
+    const top = project(pt.x, pt.y + pt.yErrPlus);
+    if (top) errPx.yTopPy = top.py;
+  }
+  if (pt.yErrMinus && pt.yErrMinus > 0) {
+    const bottom = project(pt.x, pt.y - pt.yErrMinus);
+    if (bottom) errPx.yBottomPy = bottom.py;
+  }
+  if (pt.xErrMinus && pt.xErrMinus > 0) {
+    const left = project(pt.x - pt.xErrMinus, pt.y);
+    if (left) errPx.xLeftPx = left.px;
+  }
+  if (pt.xErrPlus && pt.xErrPlus > 0) {
+    const right = project(pt.x + pt.xErrPlus, pt.y);
+    if (right) errPx.xRightPx = right.px;
+  }
+  return { ...pt, ...pixel, errPx: Object.keys(errPx).length ? errPx : undefined };
+}
+
 /**
  * Recalculate all digitized points (and pixel-anchored error bars & box plots)
  * in a dataset when its axis calibration changes.
@@ -246,6 +277,7 @@ export function recalibrateDataset(
   allAxes?: AxisSystem[],
 ): Dataset {
   const nextPoints: DigitizedPoint[] = dataset.points.map((pt) => {
+    if (pt.origin === 'imported') return projectDataPoint(pt, axis, allAxes);
     const coord = pixelToData(axis, pt.px, pt.py, allAxes);
     if (!coord) return pt;
 

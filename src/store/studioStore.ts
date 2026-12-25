@@ -11,6 +11,7 @@ import {
   dataToPixel,
   getAxisBounds,
   pixelToData,
+  projectDataPoint,
   recalibrateDataset,
   solveAxisSystem,
 } from '../core/calibration/index.ts';
@@ -593,6 +594,19 @@ function writeAutosaveProject(project: ProjectDocument): boolean {
         lastPersistedImageDataUrl = project.imageDataUrl;
         lastPersistedImageOk = true;
       } catch {
+        // A legacy save may fit by itself but leave no space for a second image.
+        // Replace it atomically in its original format and retry splitting next edit.
+        if (readSavedSessionPayload()?.project.imageDataUrl === project.imageDataUrl) {
+          try {
+            const payload: SavedSessionPayload = {
+              savedAtIso: new Date().toISOString(), title, project,
+            };
+            window.localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(payload));
+            return true;
+          } catch {
+            return false; // Keep the last recoverable save.
+          }
+        }
         try {
           window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
         } catch {
@@ -707,7 +721,7 @@ function solveAllAndRecalibrate(
     const recalibrated = recalibrateDataset(ds, ax, solvedAxes);
     // Also update calibrated error bars when raw pixel endpoints exist
     const pointsWithErrors = recalibrated.points.map((pt) =>
-      recomputePointErrorBars(pt, ax, solvedAxes),
+      pt.origin === 'imported' ? pt : recomputePointErrorBars(pt, ax, solvedAxes),
     );
     return { ...recalibrated, points: pointsWithErrors };
   });
@@ -2554,8 +2568,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         );
       } else if (proposed) {
         pins.push(
-          { id: createId('pin'), role: 'x1', px: proposed.x1.px, py: proposed.x1.py, valX: 0, rawInputX: '0' },
-          { id: createId('pin'), role: 'x2', px: proposed.x2.px, py: proposed.x2.py, valX: 10, rawInputX: '10' },
+          { id: createId('pin'), role: 'x1', px: proposed.x1.px, py: proposed.x1.py },
+          { id: createId('pin'), role: 'x2', px: proposed.x2.px, py: proposed.x2.py },
         );
       }
 
@@ -2566,8 +2580,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         );
       } else if (proposed) {
         pins.push(
-          { id: createId('pin'), role: 'y1', px: proposed.y1.px, py: proposed.y1.py, valY: 0, rawInputY: '0' },
-          { id: createId('pin'), role: 'y2', px: proposed.y2.px, py: proposed.y2.py, valY: 10, rawInputY: '10' },
+          { id: createId('pin'), role: 'y1', px: proposed.y1.px, py: proposed.y1.py },
+          { id: createId('pin'), role: 'y2', px: proposed.y2.px, py: proposed.y2.py },
         );
       }
 
@@ -2610,27 +2624,36 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       state.project.measurements,
     );
 
-    const calibratedCount = builtAxes.filter((b) =>
-      solved.axisSystems.find((a) => a.id === b.id)?.quality.isValid,
-    ).length;
+    // New panels are appended in detection order. Keep unread pins value-less
+    // so the solver cannot verify a frame until its actual scales are entered.
+    const panels = solved.axisSystems.slice(-builtAxes.length);
+    const incomplete = panels.filter((a) => !a.quality.isValid);
+    const pending = incomplete[0];
+    const missingPin = pending?.pins.find((p) =>
+      p.role === 'x1' || p.role === 'x2' ? p.valX === undefined : p.valY === undefined,
+    );
+    const summary = `Created ${panels.length} panels (${panels.length - incomplete.length}/${panels.length} verified).`;
 
     set((s) => ({
       project: {
         ...s.project,
         updatedAtIso: new Date().toISOString(),
         axisSystems: solved.axisSystems,
-        activeAxisSystemId: firstPanelId,
+        activeAxisSystemId: pending?.id ?? firstPanelId,
         datasets: solved.datasets,
         measurements: solved.measurements,
       },
       detectedPlotBoxOffer: null,
-      selectedPinId: null,
+      selectedPinId: missingPin?.id ?? null,
       selectedPointId: null,
-      activeTool: 'pan',
-      activeInspectorTab: calibratedCount > 0 ? 'extract' : 'calibrate',
+      activeTool: pending ? 'calibrate' : 'pan',
+      activeInspectorTab: pending ? 'calibrate' : 'extract',
+      ...(pending ? { inspectorOpen: true, dataSheetOpen: false } : {}),
       toast: {
-        text: `Created ${builtAxes.length} calibrated panels (${calibratedCount}/${builtAxes.length} verified). Switch panels anytime in Calibrate.`,
-        tone: 'verified',
+        text: pending
+          ? `${summary} Confirm axis values for ${incomplete.map((a) => a.name).join(', ')} in Calibrate.`
+          : `${summary} Switch panels anytime in Calibrate.`,
+        tone: pending ? 'info' : 'verified',
       },
     }));
     get().recomputeActiveAnalysis();
@@ -2642,50 +2665,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (cleanRows.length === 0) return 0;
 
     const state = get();
-    const axisId = options?.axisSystemId ?? state.project.activeAxisSystemId;
+    // CSV overlays target the selected panel. Analysis follows the source dataset
+    // even when the user has independently selected another panel.
+    const axisId = options?.axisSystemId ?? (options?.origin === 'imported'
+      ? state.project.activeAxisSystemId
+      : getActiveDataset(state).axisSystemId);
     const axis =
       state.project.axisSystems.find((a) => a.id === axisId) ?? getActiveAxis(state);
     const origin: PointOrigin = options?.origin ?? 'interpolated';
     const historyLabel = options?.historyLabel ?? `Create ${name}`;
 
-    const points: DigitizedPoint[] = cleanRows.map((row) => {
-      const pxPt = axis.quality.isValid
-        ? dataToPixel(axis, row.x, row.y, undefined, state.project.axisSystems)
-        : null;
-      const errPx: DigitizedPoint['errPx'] = {};
-      if (axis.quality.isValid && pxPt) {
-        if (row.yErrPlus && row.yErrPlus > 0) {
-          const top = dataToPixel(axis, row.x, row.y + row.yErrPlus, undefined, state.project.axisSystems);
-          if (top) errPx.yTopPy = top.py;
-        }
-        if (row.yErrMinus && row.yErrMinus > 0) {
-          const bot = dataToPixel(axis, row.x, row.y - row.yErrMinus, undefined, state.project.axisSystems);
-          if (bot) errPx.yBottomPy = bot.py;
-        }
-        if (row.xErrMinus && row.xErrMinus > 0) {
-          const left = dataToPixel(axis, row.x - row.xErrMinus, row.y, undefined, state.project.axisSystems);
-          if (left) errPx.xLeftPx = left.px;
-        }
-        if (row.xErrPlus && row.xErrPlus > 0) {
-          const right = dataToPixel(axis, row.x + row.xErrPlus, row.y, undefined, state.project.axisSystems);
-          if (right) errPx.xRightPx = right.px;
-        }
-      }
-      return {
-        id: createId('pt'),
-        px: pxPt?.px ?? 0,
-        py: pxPt?.py ?? 0,
-        x: row.x,
-        y: row.y,
-        yErrPlus: row.yErrPlus,
-        yErrMinus: row.yErrMinus,
-        xErrPlus: row.xErrPlus,
-        xErrMinus: row.xErrMinus,
-        errPx: Object.keys(errPx).length > 0 ? errPx : undefined,
-        origin,
-        excluded: false,
-      };
-    });
+    const points = cleanRows.map((row) =>
+      projectDataPoint(
+        { ...row, id: createId('pt'), px: 0, py: 0, origin, excluded: false },
+        axis,
+        state.project.axisSystems,
+      ),
+    );
 
     get().pushHistorySnapshot(historyLabel);
 

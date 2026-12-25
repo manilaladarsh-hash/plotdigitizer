@@ -11,10 +11,160 @@
 
 import type { PixelPoint, RgbColor } from '../../types/domain.ts';
 import type { ExtractedCandidatePoint, GuidedTraceResult } from '../../types/worker.ts';
-import { rgbBytesToLabTuple, rgbToLab } from './colorSpace.ts';
+import { rgbBytesToLabInto, rgbToLab } from './colorSpace.ts';
+import {
+  getSyncedWasmEngine,
+  isWasmReady,
+  wasm_zhang_suen_thin,
+} from '../../wasm/bridge.ts';
 
 const DX8 = [0, 1, 1, 1, 0, -1, -1, -1] as const;
 const DY8 = [-1, -1, 0, 1, 1, 1, 0, -1] as const;
+const _skelLabScratch = new Float64Array(3);
+
+function zhangSuenThinCore(
+  binary: Uint8Array,
+  width: number,
+  height: number,
+): { out: Uint8Array; active: Int32Array; activeCount: number } {
+  if (isWasmReady() && width >= 3 && height >= 3) {
+    const out = wasm_zhang_suen_thin(binary, width, height);
+    let activeCount = 0;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i]! !== 0) activeCount++;
+    }
+    const active = new Int32Array(activeCount);
+    let p = 0;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i]! !== 0) active[p++] = i;
+    }
+    return { out, active, activeCount };
+  }
+  const out = new Uint8Array(binary);
+  if (width < 3 || height < 3) {
+    return { out, active: new Int32Array(0), activeCount: 0 };
+  }
+
+  // Collect active interior foreground pixels in row-major order (10x-50x faster on sparse curves!)
+  let activeCount = 0;
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      if (out[row + x]! !== 0) activeCount++;
+    }
+  }
+  if (activeCount === 0) {
+    return { out, active: new Int32Array(0), activeCount: 0 };
+  }
+
+  const active = new Int32Array(activeCount);
+  let pos = 0;
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const idx = row + x;
+      if (out[idx]! !== 0) active[pos++] = idx;
+    }
+  }
+
+  const toRemove = new Int32Array(activeCount);
+  let changed = true;
+  let iter = 0;
+  const maxIter = Math.max(width, height);
+
+  while (changed && iter < maxIter && activeCount > 0) {
+    changed = false;
+    iter++;
+
+    for (let step = 0; step < 2; step++) {
+      let removeCount = 0;
+
+      for (let i = 0; i < activeCount; i++) {
+        const idx = active[i]!;
+        const idxUp = idx - width;
+        const idxDn = idx + width;
+
+        // P2..P9 clockwise starting at North
+        const p2 = out[idxUp]!;
+        const p3 = out[idxUp + 1]!;
+        const p4 = out[idx + 1]!;
+        const p5 = out[idxDn + 1]!;
+        const p6 = out[idxDn]!;
+        const p7 = out[idxDn - 1]!;
+        const p8 = out[idx - 1]!;
+        const p9 = out[idxUp - 1]!;
+
+        const B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+        if (B < 2 || B > 6) continue;
+
+        // Number of 0 -> 1 transitions in clockwise ring
+        let A = 0;
+        if (p2 === 0 && p3 === 1) A++;
+        if (p3 === 0 && p4 === 1) A++;
+        if (p4 === 0 && p5 === 1) A++;
+        if (p5 === 0 && p6 === 1) A++;
+        if (p6 === 0 && p7 === 1) A++;
+        if (p7 === 0 && p8 === 1) A++;
+        if (p8 === 0 && p9 === 1) A++;
+        if (p9 === 0 && p2 === 1) A++;
+        if (A !== 1) continue;
+
+        if (step === 0) {
+          if (p2 * p4 * p6 !== 0) continue;
+          if (p4 * p6 * p8 !== 0) continue;
+        } else {
+          if (p2 * p4 * p8 !== 0) continue;
+          if (p2 * p6 * p8 !== 0) continue;
+        }
+
+        toRemove[removeCount++] = idx;
+      }
+
+      if (removeCount > 0) {
+        changed = true;
+        for (let k = 0; k < removeCount; k++) {
+          out[toRemove[k]!] = 0;
+        }
+        // Compact active list in-place (preserves exact row-major order!)
+        let writeIdx = 0;
+        for (let i = 0; i < activeCount; i++) {
+          const idx = active[i]!;
+          if (out[idx]! !== 0) active[writeIdx++] = idx;
+        }
+        activeCount = writeIdx;
+      }
+    }
+  }
+
+  // Prune redundant L-corner staircase pixels in exact row-major order without breaking 8-connectivity
+  let finalCount = 0;
+  for (let i = 0; i < activeCount; i++) {
+    const idx = active[i]!;
+    const idxUp = idx - width;
+    const idxDn = idx + width;
+    const n = out[idxUp]!;
+    const ne = out[idxUp + 1]!;
+    const e = out[idx + 1]!;
+    const se = out[idxDn + 1]!;
+    const s = out[idxDn]!;
+    const sw = out[idxDn - 1]!;
+    const w = out[idx - 1]!;
+    const nw = out[idxUp - 1]!;
+
+    const isCorner =
+      (n && e && !s && !w && !sw) ||
+      (e && s && !w && !n && !nw) ||
+      (s && w && !n && !e && !ne) ||
+      (w && n && !e && !s && !se);
+    if (isCorner) {
+      out[idx] = 0;
+    } else {
+      active[finalCount++] = idx;
+    }
+  }
+
+  return { out, active, activeCount: finalCount };
+}
 
 /**
  * Zhang-Suen 2-subiteration topological thinning + L-corner 1-px medial pruning.
@@ -25,105 +175,7 @@ export function zhangSuenThin(
   width: number,
   height: number,
 ): Uint8Array {
-  const out = new Uint8Array(binary);
-  if (width < 3 || height < 3) return out;
-
-  const toRemove = new Int32Array(width * height);
-  let changed = true;
-  let iter = 0;
-  const maxIter = Math.max(width, height);
-
-  while (changed && iter < maxIter) {
-    changed = false;
-    iter++;
-
-    for (let step = 0; step < 2; step++) {
-      let removeCount = 0;
-
-      for (let y = 1; y < height - 1; y++) {
-        const row = y * width;
-        const rowUp = row - width;
-        const rowDn = row + width;
-
-        for (let x = 1; x < width - 1; x++) {
-          const idx = row + x;
-          if (out[idx]! === 0) continue;
-
-          // P2..P9 clockwise starting at North
-          const p2 = out[rowUp + x]!;
-          const p3 = out[rowUp + x + 1]!;
-          const p4 = out[row + x + 1]!;
-          const p5 = out[rowDn + x + 1]!;
-          const p6 = out[rowDn + x]!;
-          const p7 = out[rowDn + x - 1]!;
-          const p8 = out[row + x - 1]!;
-          const p9 = out[rowUp + x - 1]!;
-
-          const B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
-          if (B < 2 || B > 6) continue;
-
-          // Number of 0 -> 1 transitions in clockwise ring
-          let A = 0;
-          if (p2 === 0 && p3 === 1) A++;
-          if (p3 === 0 && p4 === 1) A++;
-          if (p4 === 0 && p5 === 1) A++;
-          if (p5 === 0 && p6 === 1) A++;
-          if (p6 === 0 && p7 === 1) A++;
-          if (p7 === 0 && p8 === 1) A++;
-          if (p8 === 0 && p9 === 1) A++;
-          if (p9 === 0 && p2 === 1) A++;
-          if (A !== 1) continue;
-
-          if (step === 0) {
-            if (p2 * p4 * p6 !== 0) continue;
-            if (p4 * p6 * p8 !== 0) continue;
-          } else {
-            if (p2 * p4 * p8 !== 0) continue;
-            if (p2 * p6 * p8 !== 0) continue;
-          }
-
-          toRemove[removeCount++] = idx;
-        }
-      }
-
-      if (removeCount > 0) {
-        changed = true;
-        for (let k = 0; k < removeCount; k++) {
-          out[toRemove[k]!] = 0;
-        }
-      }
-    }
-  }
-
-  // Prune redundant L-corner staircase pixels without breaking 8-connectivity
-  for (let y = 1; y < height - 1; y++) {
-    const row = y * width;
-    const rowUp = row - width;
-    const rowDn = row + width;
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      if (out[idx]! === 0) continue;
-      const n = out[rowUp + x]!;
-      const ne = out[rowUp + x + 1]!;
-      const e = out[row + x + 1]!;
-      const se = out[rowDn + x + 1]!;
-      const s = out[rowDn + x]!;
-      const sw = out[rowDn + x - 1]!;
-      const w = out[row + x - 1]!;
-      const nw = out[rowUp + x - 1]!;
-
-      const isCorner =
-        (n && e && !s && !w && !sw) ||
-        (e && s && !w && !n && !nw) ||
-        (s && w && !n && !e && !ne) ||
-        (w && n && !e && !s && !se);
-      if (isCorner) {
-        out[idx] = 0;
-      }
-    }
-  }
-
-  return out;
+  return zhangSuenThinCore(binary, width, height).out;
 }
 
 interface SkeletonBranch {
@@ -318,6 +370,8 @@ export interface SkeletonTraceOptions {
   smoothWindow: number;
   seedPoint?: PixelPoint;
   weights?: Float32Array;
+  /** Optional tight foreground ROI to skip scanning empty rows/cols */
+  roi?: { minX: number; maxX: number; minY: number; maxY: number };
 }
 
 export interface SkeletonTraceResult {
@@ -538,39 +592,85 @@ export function traceSkeletonCurves(
   height: number,
   options: SkeletonTraceOptions,
 ): SkeletonTraceResult {
-  const filledMask = fillSmallHollowMarkerHoles(binaryMask, width, height);
-  const skel = zhangSuenThin(filledMask, width, height);
-  const total = width * height;
-
-  // Step 1: Compute 8-neighbor degree of every skeleton pixel
-  const degree = new Uint8Array(total);
-  const fgPixels: number[] = [];
-  for (let y = 1; y < height - 1; y++) {
-    const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      if (skel[idx]! === 0) continue;
-      let deg = 0;
-      for (let k = 0; k < 8; k++) {
-        const nIdx = (y + DY8[k]!) * width + (x + DX8[k]!);
-        if (skel[nIdx]! !== 0) deg++;
+  // Determine tight foreground bounding box so thinning & graph tracing never allocate/scan empty borders
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  if (options.roi && options.roi.maxX >= options.roi.minX && options.roi.maxY >= options.roi.minY) {
+    minX = Math.max(0, options.roi.minX);
+    maxX = Math.min(width - 1, options.roi.maxX);
+    minY = Math.max(0, options.roi.minY);
+    maxY = Math.min(height - 1, options.roi.maxY);
+  } else {
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        if (binaryMask[row + x]! !== 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
       }
-      degree[idx] = deg;
-      fgPixels.push(idx);
     }
   }
-
-  if (fgPixels.length === 0) {
+  if (maxX < minX || maxY < minY) {
     return { trajectories: [], points: [] };
   }
 
+  // Crop strictly with 1-px border (clamped to [0..width-1] x [0..height-1] to preserve exact border semantics!)
+  const cropX0 = Math.max(0, minX - 1);
+  const cropX1 = Math.min(width - 1, maxX + 1);
+  const cropY0 = Math.max(0, minY - 1);
+  const cropY1 = Math.min(height - 1, maxY + 1);
+  const cw = cropX1 - cropX0 + 1;
+  const ch = cropY1 - cropY0 + 1;
+  const cTotal = cw * ch;
+
+  const localMask = new Uint8Array(cTotal);
+  for (let y = minY; y <= maxY; y++) {
+    const srcOff = y * width + minX;
+    const dstOff = (y - cropY0) * cw + (minX - cropX0);
+    localMask.set(binaryMask.subarray(srcOff, srcOff + (maxX - minX + 1)), dstOff);
+  }
+
+  const filledMask = fillSmallHollowMarkerHoles(localMask, cw, ch);
+  const { out: skel, active: fgPixels, activeCount: fgCount } = zhangSuenThinCore(
+    filledMask,
+    cw,
+    ch,
+  );
+
+  if (fgCount === 0) {
+    return { trajectories: [], points: [] };
+  }
+
+  // Step 1: Compute 8-neighbor degree of every skeleton pixel (active list only!)
+  const degree = new Uint8Array(cTotal);
+  for (let i = 0; i < fgCount; i++) {
+    const idx = fgPixels[i]!;
+    const idxUp = idx - cw;
+    const idxDn = idx + cw;
+    degree[idx] =
+      skel[idxUp]! +
+      skel[idxUp + 1]! +
+      skel[idx + 1]! +
+      skel[idxDn + 1]! +
+      skel[idxDn]! +
+      skel[idxDn - 1]! +
+      skel[idx - 1]! +
+      skel[idxUp - 1]!;
+  }
+
   // Step 2: Cluster adjacent degree>=3 pixels AND short H-split bridges (<= 8px) into unified junction nodes
-  const junctionId = new Int32Array(total);
+  const junctionId = new Int32Array(cTotal);
   junctionId.fill(-1);
   const rawJunctionPixels: number[][] = [];
-  const queue = new Int32Array(total);
+  const queue = new Int32Array(Math.max(16, fgCount));
 
-  for (const idx of fgPixels) {
+  for (let fi = 0; fi < fgCount; fi++) {
+    const idx = fgPixels[fi]!;
     if (degree[idx]! < 3 || junctionId[idx]! !== -1) continue;
     const jId = rawJunctionPixels.length;
     const cluster: number[] = [];
@@ -582,13 +682,13 @@ export function traceSkeletonCurves(
     while (head < tail) {
       const cur = queue[head++]!;
       cluster.push(cur);
-      const cx = cur % width;
-      const cy = (cur - cx) / width;
+      const cx = cur % cw;
+      const cy = (cur - cx) / cw;
       for (let k = 0; k < 8; k++) {
         const nx = cx + DX8[k]!;
         const ny = cy + DY8[k]!;
-        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-        const nIdx = ny * width + nx;
+        if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
+        const nIdx = ny * cw + nx;
         if (degree[nIdx]! >= 3 && junctionId[nIdx]! === -1) {
           junctionId[nIdx] = jId;
           queue[tail++] = nIdx;
@@ -619,18 +719,18 @@ export function traceSkeletonCurves(
     if (ra !== rb) parent[rb] = ra;
   };
 
-  const bridgeVisited = new Uint8Array(total);
+  const bridgeVisited = new Uint8Array(cTotal);
   const absorbedBridgePixels: Array<{ jA: number; jB: number; path: number[] }> = [];
 
   for (let j = 0; j < rawJunctionPixels.length; j++) {
     for (const jPix of rawJunctionPixels[j]!) {
-      const jx = jPix % width;
-      const jy = (jPix - jx) / width;
+      const jx = jPix % cw;
+      const jy = (jPix - jx) / cw;
       for (let k = 0; k < 8; k++) {
         const nx = jx + DX8[k]!;
         const ny = jy + DY8[k]!;
-        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-        const startIdx = ny * width + nx;
+        if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
+        const startIdx = ny * cw + nx;
         if (skel[startIdx]! === 0 || junctionId[startIdx]! !== -1 || bridgeVisited[startIdx]! !== 0) {
           continue;
         }
@@ -642,14 +742,14 @@ export function traceSkeletonCurves(
         let hitJ = -1;
 
         for (let step = 0; step < 9; step++) {
-          const cx = cur % width;
-          const cy = (cur - cx) / width;
+          const cx = cur % cw;
+          const cy = (cur - cx) / cw;
           let nextPix = -1;
           for (let d = 0; d < 8; d++) {
             const tx = cx + DX8[d]!;
             const ty = cy + DY8[d]!;
-            if (tx < 0 || tx >= width || ty < 0 || ty >= height) continue;
-            const nIdx = ty * width + tx;
+            if (tx < 0 || tx >= cw || ty < 0 || ty >= ch) continue;
+            const nIdx = ty * cw + tx;
             if (nIdx === prev || skel[nIdx]! === 0) continue;
             if (junctionId[nIdx]! !== -1) {
               if (junctionId[nIdx]! !== j || path.length >= 2) {
@@ -675,7 +775,7 @@ export function traceSkeletonCurves(
     }
   }
 
-  // Re-index unified junction IDs and compute junction centers
+  // Re-index unified junction IDs and compute junction centers (in global coordinates)
   const rootToUnified = new Map<number, number>();
   const junctionCenters: PixelPoint[] = [];
   const junctionPixelSets: number[][] = [];
@@ -704,10 +804,10 @@ export function traceSkeletonCurves(
     let sx = 0;
     let sy = 0;
     for (const p of pixList) {
-      const px = p % width;
-      const py = (p - px) / width;
-      sx += px + 0.5;
-      sy += py + 0.5;
+      const px = p % cw;
+      const py = (p - px) / cw;
+      sx += cropX0 + px + 0.5;
+      sy += cropY0 + py + 0.5;
     }
     junctionCenters.push({
       px: sx / Math.max(1, pixList.length),
@@ -716,7 +816,7 @@ export function traceSkeletonCurves(
   }
 
   // Step 3: Extract all maximal non-junction branches (chains of pixels)
-  const visitedEdge = new Uint8Array(total);
+  const visitedEdge = new Uint8Array(cTotal);
   const branches: SkeletonBranch[] = [];
 
   const traceBranchFrom = (
@@ -732,16 +832,16 @@ export function traceSkeletonCurves(
     let endJ = -1;
 
     while (true) {
-      const cx = cur % width;
-      const cy = (cur - cx) / width;
+      const cx = cur % cw;
+      const cy = (cur - cx) / cw;
       let nextCandidate = -1;
       let hitJunction = -1;
 
       for (let k = 0; k < 8; k++) {
         const nx = cx + DX8[k]!;
         const ny = cy + DY8[k]!;
-        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-        const nIdx = ny * width + nx;
+        if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
+        const nIdx = ny * cw + nx;
         if (nIdx === prev || skel[nIdx]! === 0) continue;
 
         const nj = junctionId[nIdx]!;
@@ -773,9 +873,9 @@ export function traceSkeletonCurves(
     const pixels: PixelPoint[] = [];
     if (startJ !== -1) pixels.push(junctionCenters[startJ]!);
     for (const idx of chainIdx) {
-      const x = idx % width;
-      const y = (idx - x) / width;
-      pixels.push({ px: x + 0.5, py: y + 0.5 });
+      const x = idx % cw;
+      const y = (idx - x) / cw;
+      pixels.push({ px: cropX0 + x + 0.5, py: cropY0 + y + 0.5 });
     }
     if (endJ !== -1) pixels.push(junctionCenters[endJ]!);
 
@@ -794,13 +894,13 @@ export function traceSkeletonCurves(
   // Start branches from junction boundaries
   for (let j = 0; j < junctionPixelSets.length; j++) {
     for (const jPix of junctionPixelSets[j]!) {
-      const jx = jPix % width;
-      const jy = (jPix - jx) / width;
+      const jx = jPix % cw;
+      const jy = (jPix - jx) / cw;
       for (let k = 0; k < 8; k++) {
         const nx = jx + DX8[k]!;
         const ny = jy + DY8[k]!;
-        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-        const nIdx = ny * width + nx;
+        if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
+        const nIdx = ny * cw + nx;
         if (skel[nIdx]! !== 0 && junctionId[nIdx]! === -1 && visitedEdge[nIdx]! === 0) {
           traceBranchFrom(nIdx, j, jPix);
         }
@@ -809,13 +909,15 @@ export function traceSkeletonCurves(
   }
 
   // Start open branches from degree-1 endpoints
-  for (const idx of fgPixels) {
+  for (let fi = 0; fi < fgCount; fi++) {
+    const idx = fgPixels[fi]!;
     if (junctionId[idx]! !== -1 || visitedEdge[idx]! !== 0 || degree[idx]! !== 1) continue;
     traceBranchFrom(idx, -1, -1);
   }
 
   // Remaining closed loops (all pixels degree 2)
-  for (const idx of fgPixels) {
+  for (let fi = 0; fi < fgCount; fi++) {
+    const idx = fgPixels[fi]!;
     if (junctionId[idx]! !== -1 || visitedEdge[idx]! !== 0) continue;
     traceBranchFrom(idx, -1, -1);
   }
@@ -1250,8 +1352,7 @@ class MinHeap {
     }
   }
 
-  pop(): { key: number; val: number } {
-    const key = this.keys[0]!;
+  popVal(): number {
     const val = this.vals[0]!;
     this.size--;
     if (this.size > 0) {
@@ -1274,12 +1375,12 @@ class MinHeap {
         i = smallest;
       }
     }
-    return { key, val };
+    return val;
   }
 }
 
 /**
- * Guided Curve Tracer: 8-connected Dijkstra shortest-path ridge follower between waypoints
+ * Guided Curve Tracer: 8-connected A* shortest-path ridge follower between waypoints
  * using perceptual CIELAB foreground coverage + smoothness penalty + normal centerline refinement.
  */
 export function guidedTraceSync(
@@ -1303,14 +1404,61 @@ export function guidedTraceSync(
     };
   }
 
+  // Zero-copy Rust/WASM 8-connected perceptual A* guided tracer
+  const wasmEngine = getSyncedWasmEngine(rgba, width, height);
+  if (wasmEngine) {
+    const flatWp = new Float64Array(waypoints.length * 2);
+    for (let i = 0; i < waypoints.length; i++) {
+      flatWp[i * 2] = waypoints[i]!.px;
+      flatWp[i * 2 + 1] = waypoints[i]!.py;
+    }
+    const packed = wasmEngine.guided_trace(
+      flatWp,
+      targetColor.r & 255,
+      targetColor.g & 255,
+      targetColor.b & 255,
+      bgColor.r & 255,
+      bgColor.g & 255,
+      bgColor.b & 255,
+      Math.max(1, stepPx),
+      searchRadiusPx,
+    );
+    if (packed.length >= 3) {
+      const rawLen = Math.round(packed[0]!);
+      const resLen = Math.round(packed[1]!);
+      const totalLengthPx = packed[2]!;
+      const rawPath: PixelPoint[] = new Array(rawLen);
+      let off = 3;
+      for (let i = 0; i < rawLen; i++) {
+        rawPath[i] = { px: packed[off]!, py: packed[off + 1]! };
+        off += 2;
+      }
+      const resampledPoints: PixelPoint[] = new Array(resLen);
+      for (let i = 0; i < resLen; i++) {
+        resampledPoints[i] = { px: packed[off]!, py: packed[off + 1]! };
+        off += 2;
+      }
+      return { rawPath, resampledPoints, totalLengthPx };
+    }
+  }
+
   const fgLab = rgbToLab(targetColor);
   const bgLab = rgbToLab(bgColor);
   const vL = fgLab.L - bgLab.L;
   const vA = fgLab.a - bgLab.a;
   const vB = fgLab.b - bgLab.b;
-  const segLen2 = Math.max(1e-6, vL * vL + vA * vA + vB * vB);
+  const invSegLen2 = 1 / Math.max(1e-6, vL * vL + vA * vA + vB * vB);
+  const invDirectDenom = 1 / (22 * 22);
+  const invPerpDenom = 1 / (14 * 14);
+
+  // L1-resident 4096-entry exact 24-bit RGB -> coverage cache (shared across all waypoint segments!)
+  const covCacheKey = new Int32Array(4096);
+  covCacheKey.fill(-1);
+  const covCacheVal = new Float32Array(4096);
 
   const rawPath: PixelPoint[] = [];
+  const stepLens = [1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2] as const;
+  const diagExtra = Math.SQRT2 - 1;
 
   for (let wIdx = 0; wIdx + 1 < waypoints.length; wIdx++) {
     const pStart = waypoints[wIdx]!;
@@ -1328,40 +1476,54 @@ export function guidedTraceSync(
     // Continuous CIELAB color coverage in [0, 1] handling anti-aliased curve edges
     const coverage = new Float32Array(roiN);
     for (let ly = 0; ly < roiH; ly++) {
-      const gy = y0 + ly;
-      const gRow = gy * width;
+      const gRow = (y0 + ly) * width;
       const lRow = ly * roiW;
       for (let lx = 0; lx < roiW; lx++) {
-        const gx = x0 + lx;
-        const off = (gRow + gx) * 4;
-        const [L, a, b] = rgbBytesToLabTuple(
-          rgba[off]!,
-          rgba[off + 1]!,
-          rgba[off + 2]!,
-        );
-
-        const dFgSq = (L - fgLab.L) ** 2 + (a - fgLab.a) ** 2 + (b - fgLab.b) ** 2;
-        const dBgSq = (L - bgLab.L) ** 2 + (a - bgLab.a) ** 2 + (b - bgLab.b) ** 2;
-        if (dBgSq < 25) {
-          coverage[lRow + lx] = 0;
+        const off = (gRow + x0 + lx) << 2;
+        const r = rgba[off]!;
+        const g = rgba[off + 1]!;
+        const b = rgba[off + 2]!;
+        const rgbKey = (r << 16) | (g << 8) | b;
+        const slot = (Math.imul(rgbKey, 2654435761) >>> 20) & 4095;
+        if (covCacheKey[slot] === rgbKey) {
+          coverage[lRow + lx] = covCacheVal[slot]!;
           continue;
         }
 
-        // Direct perceptual proximity to target color
-        const directCov = Math.exp(-dFgSq / (22 * 22));
+        rgbBytesToLabInto(r, g, b, _skelLabScratch, 0);
+        const L = _skelLabScratch[0]!;
+        const a = _skelLabScratch[1]!;
+        const lb = _skelLabScratch[2]!;
 
-        // Anti-aliased blend projection along bgLab -> fgLab segment
         const wL = L - bgLab.L;
         const wA = a - bgLab.a;
-        const wB = b - bgLab.b;
-        const t = Math.max(0, Math.min(1, (wL * vL + wA * vA + wB * vB) / segLen2));
-        const pL = bgLab.L + t * vL;
-        const pA = bgLab.a + t * vA;
-        const pB = bgLab.b + t * vB;
-        const perpSq = (L - pL) ** 2 + (a - pA) ** 2 + (b - pB) ** 2;
-        const blendCov = t * Math.exp(-perpSq / (14 * 14));
+        const wB = lb - bgLab.b;
+        const dBgSq = wL * wL + wA * wA + wB * wB;
+        let cov = 0;
+        if (dBgSq >= 25) {
+          const dfL = L - fgLab.L;
+          const dfA = a - fgLab.a;
+          const dfB = lb - fgLab.b;
+          const dFgSq = dfL * dfL + dfA * dfA + dfB * dfB;
+          const directCov = Math.exp(-dFgSq * invDirectDenom);
 
-        coverage[lRow + lx] = Math.max(directCov, blendCov);
+          let t = (wL * vL + wA * vA + wB * vB) * invSegLen2;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+          const pL = bgLab.L + t * vL;
+          const pA = bgLab.a + t * vA;
+          const pB = bgLab.b + t * vB;
+          const eL = L - pL;
+          const eA = a - pA;
+          const eB = lb - pB;
+          const perpSq = eL * eL + eA * eA + eB * eB;
+          const blendCov = t * Math.exp(-perpSq * invPerpDenom);
+          cov = directCov > blendCov ? directCov : blendCov;
+        }
+
+        covCacheKey[slot] = rgbKey;
+        covCacheVal[slot] = cov;
+        coverage[lRow + lx] = cov;
       }
     }
 
@@ -1375,6 +1537,7 @@ export function guidedTraceSync(
 
     const dist = new Float64Array(roiN);
     dist.fill(Infinity);
+    const closed = new Uint8Array(roiN);
     const prev = new Int32Array(roiN);
     prev.fill(-1);
     const prevDir = new Int8Array(roiN);
@@ -1382,15 +1545,18 @@ export function guidedTraceSync(
 
     const heap = new MinHeap(Math.min(roiN, 4096));
     dist[startNode] = 0;
-    heap.push(0, startNode);
-
-    const stepLens = [1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2] as const;
+    const sdx = sx >= ex ? sx - ex : ex - sx;
+    const sdy = sy >= ey ? sy - ey : ey - sy;
+    const hStart = 0.02 * ((sdx > sdy ? sdx : sdy) + diagExtra * (sdx < sdy ? sdx : sdy));
+    heap.push(hStart, startNode);
 
     while (heap.size > 0) {
-      const { key: curDist, val: u } = heap.pop();
-      if (curDist > dist[u]!) continue;
+      const u = heap.popVal();
+      if (closed[u]! !== 0) continue;
+      closed[u] = 1;
       if (u === endNode) break;
 
+      const curDist = dist[u]!;
       const ux = u % roiW;
       const uy = (u - ux) / roiW;
       const uDir = prevDir[u]!;
@@ -1401,14 +1567,15 @@ export function guidedTraceSync(
         if (vx < 0 || vx >= roiW || vy < 0 || vy >= roiH) continue;
 
         const v = vy * roiW + vx;
+        if (closed[v]! !== 0) continue;
         const cov = coverage[v]!;
         const miss = 1 - cov;
 
         // Perceptual ridge cost + mild directional smoothness penalty to suppress jaggedness
         let turnPenalty = 0;
         if (uDir !== -1 && uDir !== d) {
-          const diff = Math.abs(uDir - d);
-          const angularStep = Math.min(diff, 8 - diff);
+          const diff = uDir > d ? uDir - d : d - uDir;
+          const angularStep = diff < 8 - diff ? diff : 8 - diff;
           turnPenalty = angularStep * 0.012;
         }
         const edgeCost = stepLens[d]! * (0.02 + 18.0 * miss * miss + turnPenalty);
@@ -1418,7 +1585,10 @@ export function guidedTraceSync(
           dist[v] = nd;
           prev[v] = u;
           prevDir[v] = d;
-          heap.push(nd, v);
+          const adx = vx >= ex ? vx - ex : ex - vx;
+          const ady = vy >= ey ? vy - ey : ey - vy;
+          const h = 0.02 * ((adx > ady ? adx : ady) + diagExtra * (adx < ady ? adx : ady));
+          heap.push(nd + h, v);
         }
       }
     }

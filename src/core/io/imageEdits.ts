@@ -1,4 +1,10 @@
 import type { ImageEditState, PixelPoint, RectPx } from '../../types/domain.ts';
+import {
+  isWasmReady,
+  wasm_apply_tone_adjustments,
+  wasm_rotate_fine_rgba,
+  wasm_warp_perspective_quad,
+} from '../../wasm/bridge.ts';
 
 export interface RgbaBuffer {
   data: Uint8ClampedArray;
@@ -79,6 +85,32 @@ function warpPerspectiveQuad(
   src: RgbaBuffer,
   quad: readonly [PixelPoint, PixelPoint, PixelPoint, PixelPoint],
 ): RgbaBuffer {
+  if (isWasmReady()) {
+    const q = new Float64Array([
+      quad[0].px, quad[0].py,
+      quad[1].px, quad[1].py,
+      quad[2].px, quad[2].py,
+      quad[3].px, quad[3].py,
+    ]);
+    const packed = wasm_warp_perspective_quad(
+      new Uint8Array(src.data.buffer, src.data.byteOffset, src.data.byteLength),
+      src.width,
+      src.height,
+      q,
+    );
+    if (packed.length >= 8) {
+      const view = new DataView(packed.buffer, packed.byteOffset, 8);
+      const outW = view.getUint32(0, true);
+      const outH = view.getUint32(4, true);
+      if (outW > 0 && outH > 0 && packed.length >= 8 + outW * outH * 4) {
+        return {
+          data: new Uint8ClampedArray(packed.slice(8)),
+          width: outW,
+          height: outH,
+        };
+      }
+    }
+  }
   const [tl, tr, br, bl] = quad;
   const dist = (a: PixelPoint, b: PixelPoint) => Math.hypot(b.px - a.px, b.py - a.py);
   const outW = Math.max(2, Math.round(0.5 * (dist(tl, tr) + dist(bl, br))));
@@ -237,6 +269,21 @@ function applyPixelToneAdjustments(buf: RgbaBuffer, edits: ImageEditState): Rgba
     edits.brightness !== 0 || edits.contrast !== 0 || edits.grayscale || edits.invert;
   if (!hasTone) return buf;
 
+  if (isWasmReady()) {
+    const out = wasm_apply_tone_adjustments(
+      new Uint8Array(buf.data.buffer, buf.data.byteOffset, buf.data.byteLength),
+      edits.brightness,
+      edits.contrast,
+      edits.grayscale,
+      edits.invert,
+    );
+    return {
+      data: new Uint8ClampedArray(out.buffer, out.byteOffset, out.byteLength),
+      width: buf.width,
+      height: buf.height,
+    };
+  }
+
   const data = buf.data;
   const bOff = Math.max(-100, Math.min(100, edits.brightness)) * 2.55;
   const cVal = Math.max(-100, Math.min(100, edits.contrast)) * 2.55;
@@ -272,6 +319,169 @@ function applyPixelToneAdjustments(buf: RgbaBuffer, edits: ImageEditState): Rgba
   return buf;
 }
 
+function estimateBorderPaperRgb(src: RgbaBuffer): [number, number, number] {
+  const { data, width, height } = src;
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+  const stepX = Math.max(1, Math.floor(width / 40));
+  const stepY = Math.max(1, Math.floor(height / 40));
+  const addPx = (x: number, y: number) => {
+    const idx = (y * width + x) * 4;
+    rSum += data[idx]!;
+    gSum += data[idx + 1]!;
+    bSum += data[idx + 2]!;
+    count++;
+  };
+  for (let x = 0; x < width; x += stepX) {
+    addPx(x, 0);
+    addPx(x, height - 1);
+  }
+  for (let y = 0; y < height; y += stepY) {
+    addPx(0, y);
+    addPx(width - 1, y);
+  }
+  if (count === 0) return [255, 255, 255];
+  return [Math.round(rSum / count), Math.round(gSum / count), Math.round(bSum / count)];
+}
+
+/**
+ * Fine arbitrary-angle rotation around image center (bilinear interpolation, same dimensions,
+ * out-of-bounds corners filled with estimated border paper color).
+ */
+function rotateFineRgba(src: RgbaBuffer, angleDeg: number): RgbaBuffer {
+  const clamped = Math.max(-45, Math.min(45, angleDeg));
+  if (!Number.isFinite(clamped) || Math.abs(clamped) < 1e-3) return src;
+
+  if (isWasmReady()) {
+    const out = wasm_rotate_fine_rgba(
+      new Uint8Array(src.data.buffer, src.data.byteOffset, src.data.byteLength),
+      src.width,
+      src.height,
+      clamped,
+    );
+    return {
+      data: new Uint8ClampedArray(out.buffer, out.byteOffset, out.byteLength),
+      width: src.width,
+      height: src.height,
+    };
+  }
+
+  const { data: sData, width: w, height: h } = src;
+  const out = new Uint8ClampedArray(w * h * 4);
+  const rad = (clamped * Math.PI) / 180;
+  const cosA = Math.cos(-rad);
+  const sinA = Math.sin(-rad);
+  const cx = (w - 1) * 0.5;
+  const cy = (h - 1) * 0.5;
+  const [bgR, bgG, bgB] = estimateBorderPaperRgb(src);
+
+  for (let y = 0; y < h; y++) {
+    const dy = y - cy;
+    for (let x = 0; x < w; x++) {
+      const dx = x - cx;
+      const sx = cx + dx * cosA - dy * sinA;
+      const sy = cy + dx * sinA + dy * cosA;
+      const outIdx = (y * w + x) * 4;
+
+      if (sx < 0 || sy < 0 || sx > w - 1 || sy > h - 1) {
+        out[outIdx] = bgR;
+        out[outIdx + 1] = bgG;
+        out[outIdx + 2] = bgB;
+        out[outIdx + 3] = 255;
+        continue;
+      }
+
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const x1 = Math.min(w - 1, x0 + 1);
+      const y1 = Math.min(h - 1, y0 + 1);
+      const fx = sx - x0;
+      const fy = sy - y0;
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+
+      const i00 = (y0 * w + x0) * 4;
+      const i10 = (y0 * w + x1) * 4;
+      const i01 = (y1 * w + x0) * 4;
+      const i11 = (y1 * w + x1) * 4;
+
+      for (let ch = 0; ch < 4; ch++) {
+        out[outIdx + ch] = clampByte(
+          w00 * sData[i00 + ch]! +
+            w10 * sData[i10 + ch]! +
+            w01 * sData[i01 + ch]! +
+            w11 * sData[i11 + ch]!,
+        );
+      }
+    }
+  }
+
+  return { data: out, width: w, height: h };
+}
+
+/**
+ * Estimate optimal brightness & contrast adjustments (in [-100, 100]) by stretching
+ * the 2nd–98th luminance percentiles of faded or low-contrast figure scans.
+ */
+export function computeAutoContrastParams(rgba: RgbaBuffer): {
+  brightness: number;
+  contrast: number;
+} {
+  const hist = new Uint32Array(256);
+  const { data, width, height } = rgba;
+  const total = width * height;
+  const step = Math.max(1, Math.floor(total / 60000));
+  let sampled = 0;
+  for (let p = 0; p < total; p += step) {
+    const idx = p * 4;
+    const lum = Math.round(0.2126 * data[idx]! + 0.7152 * data[idx + 1]! + 0.0722 * data[idx + 2]!);
+    hist[lum < 0 ? 0 : lum > 255 ? 255 : lum]!++;
+    sampled++;
+  }
+  if (sampled === 0) return { brightness: 0, contrast: 0 };
+
+  // Scientific figures are mostly paper background with thin ink lines (~0.3%–2% of pixels):
+  // use the 0.3rd percentile for dark ink floor and 98th percentile for paper white ceiling.
+  const lowTarget = Math.max(1, sampled * 0.003);
+  const highTarget = sampled * 0.98;
+  let acc = 0;
+  let lo = 0;
+  let hi = 255;
+  for (let b = 0; b < 256; b++) {
+    acc += hist[b]!;
+    if (acc >= lowTarget) {
+      lo = b;
+      break;
+    }
+  }
+  acc = 0;
+  for (let b = 0; b < 256; b++) {
+    acc += hist[b]!;
+    if (acc >= highTarget) {
+      hi = b;
+      break;
+    }
+  }
+
+  const span = Math.max(20, hi - lo);
+  if (lo <= 25 && hi >= 235) {
+    return { brightness: 0, contrast: 0 };
+  }
+
+  // Stretch [lo..hi] cleanly toward [10..248] without darkening white paper
+  const desiredFactor = Math.min(2.6, Math.max(1.0, 238 / span));
+  const cVal = (259 * 255 * (desiredFactor - 1)) / (259 + 255 * desiredFactor);
+  const contrast = Math.max(-100, Math.min(85, Math.round(cVal / 2.55)));
+  const mid = 0.5 * (lo + hi);
+  const bOff = 1 - desiredFactor * (mid - 128);
+  const brightness = Math.max(-35, Math.min(45, Math.round(bOff / 2.55)));
+  return { brightness, contrast };
+}
+
 /**
  * Pure pixel-buffer implementation of non-destructive image edits
  * (usable in both browser canvas pipelines and headless Node tests).
@@ -291,6 +501,9 @@ export function applyImageEditsToRgba(src: RgbaBuffer, edits: ImageEditState): R
   }
   if (edits.rotationDeg !== 0 || edits.flipH || edits.flipV) {
     current = rotateFlipRgba(current, edits.rotationDeg, edits.flipH, edits.flipV);
+  }
+  if (edits.fineRotationDeg && Math.abs(edits.fineRotationDeg) >= 0.05) {
+    current = rotateFineRgba(current, edits.fineRotationDeg);
   }
   current = applyPixelToneAdjustments(current, edits);
   return current;

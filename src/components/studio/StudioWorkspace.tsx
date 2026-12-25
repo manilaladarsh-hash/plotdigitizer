@@ -1,5 +1,14 @@
 import { Scan, Upload, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type DragEvent, type JSX } from 'react';
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type JSX,
+} from 'react';
 import './studio.css';
 import { CVWorkerProvider, useCVActions } from '../../hooks/useCVWorker.tsx';
 import { useFileIngestion } from '../../hooks/useFileIngestion.ts';
@@ -19,14 +28,30 @@ import { FloatingPinPopover } from './FloatingPinPopover.tsx';
 import { FloatingPointPopover } from './FloatingPointPopover.tsx';
 import { FloatingToolDock } from './FloatingToolDock.tsx';
 import { InspectorPanel } from './InspectorPanel.tsx';
-import { QuickGuideModal } from './QuickGuideModal.tsx';
 import { TopFloatingBar } from './TopFloatingBar.tsx';
 import { WelcomeStage } from './WelcomeStage.tsx';
-import { ExportModal } from './modals/ExportModal.tsx';
-import { ImageEditModal } from './modals/ImageEditModal.tsx';
-import { PdfCropModal } from './modals/PdfCropModal.tsx';
-import { SamplePickerModal } from './modals/SamplePickerModal.tsx';
-import { ShortcutSheet } from './modals/ShortcutSheet.tsx';
+
+const QuickGuideModal = lazy(() =>
+  import('./QuickGuideModal.tsx').then((m) => ({ default: m.QuickGuideModal })),
+);
+const ExportModal = lazy(() =>
+  import('./modals/ExportModal.tsx').then((m) => ({ default: m.ExportModal })),
+);
+const ImageEditModal = lazy(() =>
+  import('./modals/ImageEditModal.tsx').then((m) => ({ default: m.ImageEditModal })),
+);
+const ImportDataModal = lazy(() =>
+  import('./modals/ImportDataModal.tsx').then((m) => ({ default: m.ImportDataModal })),
+);
+const PdfCropModal = lazy(() =>
+  import('./modals/PdfCropModal.tsx').then((m) => ({ default: m.PdfCropModal })),
+);
+const SamplePickerModal = lazy(() =>
+  import('./modals/SamplePickerModal.tsx').then((m) => ({ default: m.SamplePickerModal })),
+);
+const ShortcutSheet = lazy(() =>
+  import('./modals/ShortcutSheet.tsx').then((m) => ({ default: m.ShortcutSheet })),
+);
 
 function formatOfferTick(value: number): string {
   if (!Number.isFinite(value)) return '0';
@@ -106,8 +131,8 @@ function StudioWorkspaceInner(): JSX.Element {
 
   const theme = useStudioStore((s) => s.theme);
   const hasImage = useStudioStore((s) => Boolean(s.project.imageDataUrl));
-  const processedCanvas = useStudioStore((s) => s.processedCanvas);
-  const processedImageData = useStudioStore((s) => s.processedImageData);
+  const hasProcessedCanvas = useStudioStore((s) => s.processedCanvas !== null);
+  const hasProcessedImageData = useStudioStore((s) => s.processedImageData !== null);
   const imageVersion = useStudioStore((s) => s.imageVersion);
   const activeTool = useStudioStore((s) => s.activeTool);
   const setActiveTool = useStudioStore((s) => s.setActiveTool);
@@ -131,7 +156,7 @@ function StudioWorkspaceInner(): JSX.Element {
   const isCvBusy = useStudioStore((s) => s.isCvBusy);
   const cvStatusMessage = useStudioStore((s) => s.cvStatusMessage);
 
-  const { runAutoCalibrateWithOcr, runFullAutoDigitize } = useCVActions();
+  const { runAutoCalibrateWithOcr, runFullAutoDigitize, runSetupAllPanels } = useCVActions();
   const ingestFile = useFileIngestion();
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const dragDepthRef = useRef(0);
@@ -146,7 +171,7 @@ function StudioWorkspaceInner(): JSX.Element {
 
   // Quiet background Smart Auto-Calibrate (plot box + local tick OCR + multi-panel) for fresh uncalibrated figures
   useEffect(() => {
-    if (!processedImageData) return;
+    if (!hasProcessedImageData) return;
     if (lastAssistedImageVersionRef.current === imageVersion) return;
 
     const state = useStudioStore.getState();
@@ -162,7 +187,7 @@ function StudioWorkspaceInner(): JSX.Element {
 
     lastAssistedImageVersionRef.current = imageVersion;
     void runAutoCalibrateWithOcr({ silent: true });
-  }, [imageVersion, processedImageData, runAutoCalibrateWithOcr]);
+  }, [imageVersion, hasProcessedImageData, runAutoCalibrateWithOcr]);
 
   // Keyboard support for multi-point marquee selection (Delete / Backspace / Escape)
   useEffect(() => {
@@ -257,12 +282,12 @@ function StudioWorkspaceInner(): JSX.Element {
   };
 
   const stepPrompt = useMemo(
-    () => (processedCanvas ? getStepPrompt(activeTool, activeAxis) : null),
-    [processedCanvas, activeTool, activeAxis],
+    () => (hasProcessedCanvas ? getStepPrompt(activeTool, activeAxis) : null),
+    [hasProcessedCanvas, activeTool, activeAxis],
   );
 
   const showAssistOffer =
-    processedCanvas !== null &&
+    hasProcessedCanvas &&
     detectedPlotBoxOffer !== null &&
     !dataSheetOpen &&
     activeAxis.pins.length === 0;
@@ -389,6 +414,16 @@ function StudioWorkspaceInner(): JSX.Element {
                 >
                   Apply axes
                 </button>
+                {offerPanels.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={isCvBusy}
+                    onClick={() => void runSetupAllPanels()}
+                    className="rams-btn-subtle rams-btn-sm rounded-[var(--radius-pill)] px-2.5"
+                  >
+                    Setup all {offerPanels.length} panels
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -458,6 +493,16 @@ function StudioWorkspaceInner(): JSX.Element {
                 >
                   Apply 4 pins
                 </button>
+                {offerPanels.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={isCvBusy}
+                    onClick={() => void runSetupAllPanels()}
+                    className="rams-btn-subtle rams-btn-sm rounded-[var(--radius-pill)] px-2.5"
+                  >
+                    Setup all {offerPanels.length}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -578,15 +623,18 @@ function StudioWorkspaceInner(): JSX.Element {
         </div>
       )}
 
-      {/* Layer 50: Floating Architectural Modals */}
-      {quickGuideOpen && <QuickGuideModal />}
-      {activeModal === 'export' && <ExportModal />}
-      {activeModal === 'pdf' && (
-        <PdfCropModal file={pendingPdfFile} onClose={closeModal} />
-      )}
-      {activeModal === 'samples' && <SamplePickerModal />}
-      {activeModal === 'imageEdits' && <ImageEditModal />}
-      {activeModal === 'shortcuts' && <ShortcutSheet />}
+      {/* Layer 50: Floating Architectural Modals (lazy-loaded on demand) */}
+      <Suspense fallback={null}>
+        {quickGuideOpen && <QuickGuideModal />}
+        {activeModal === 'export' && <ExportModal />}
+        {activeModal === 'pdf' && (
+          <PdfCropModal file={pendingPdfFile} onClose={closeModal} />
+        )}
+        {activeModal === 'samples' && <SamplePickerModal />}
+        {activeModal === 'imageEdits' && <ImageEditModal />}
+        {activeModal === 'importData' && <ImportDataModal />}
+        {activeModal === 'shortcuts' && <ShortcutSheet />}
+      </Suspense>
     </div>
   );
 }

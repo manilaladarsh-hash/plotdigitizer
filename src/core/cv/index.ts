@@ -46,6 +46,7 @@ import {
 import {
   detectLegendBoxesSync,
   detectPlotBoxSync,
+  expandToEnclosingSpineBox,
   removeGridSync,
   runInkCheckSync,
 } from './autoAxesAndGrid.ts';
@@ -110,6 +111,7 @@ export {
 
   // Plot-box detection, legend detection, grid removal & QA ink-check
   detectPlotBoxSync,
+  expandToEnclosingSpineBox,
   detectLegendBoxesSync,
   removeGridSync,
   runInkCheckSync,

@@ -436,11 +436,32 @@ export function CanvasStage() {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const maskOverlayImageDataRef = useRef<ImageData | null>(null);
   const maskCanvasVersionRef = useRef<number>(-1);
+  const maskCanvasThemeRef = useRef<string | null>(null);
   const dragRef = useRef<DragInteraction | null>(null);
   const pinBadgeLayoutsRef = useRef<PinBadgeLayout[]>([]);
   const spaceHeldRef = useRef(false);
   const snapTimerRef = useRef<number | null>(null);
+  const snapRequestSeqRef = useRef(0);
+  const pointerRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{
+    clientX: number;
+    clientY: number;
+    altKey: boolean;
+  } | null>(null);
+  const pendingBrushSegmentsRef = useRef<
+    Array<{ from: PixelPoint; to: PixelPoint; erase: boolean }>
+  >([]);
+  const pendingEraseSegmentsRef = useRef<
+    Array<{ from: PixelPoint; to: PixelPoint }>
+  >([]);
+  const hoverCursorRef = useRef<HoverCursorKind>('none');
+  const hoverCurveCueRef = useRef<{
+    sx: number;
+    sy: number;
+    rgb: RgbColor;
+  } | null>(null);
 
   const [stageSize, setStageSize] = useState(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
@@ -464,6 +485,33 @@ export function CanvasStage() {
   const [shiftHeld, setShiftHeld] = useState(false);
   const [altHeld, setAltHeld] = useState(false);
   const [isRightPanning, setIsRightPanning] = useState(false);
+
+  const updateHoverCursor = useCallback((next: HoverCursorKind) => {
+    if (hoverCursorRef.current === next) return;
+    hoverCursorRef.current = next;
+    setHoverCursor(next);
+  }, []);
+
+  const updateHoverCurveCue = useCallback(
+    (next: { sx: number; sy: number; rgb: RgbColor } | null) => {
+      const prev = hoverCurveCueRef.current;
+      if (prev === null && next === null) return;
+      if (
+        prev !== null &&
+        next !== null &&
+        Math.abs(prev.sx - next.sx) < 0.75 &&
+        Math.abs(prev.sy - next.sy) < 0.75 &&
+        prev.rgb.r === next.rgb.r &&
+        prev.rgb.g === next.rgb.g &&
+        prev.rgb.b === next.rgb.b
+      ) {
+        return;
+      }
+      hoverCurveCueRef.current = next;
+      setHoverCurveCue(next);
+    },
+    [],
+  );
 
   const theme = useStudioStore((s) => s.theme);
   const processedCanvas = useStudioStore((s) => s.processedCanvas);
@@ -494,8 +542,22 @@ export function CanvasStage() {
   const magneticSnap = useStudioStore((s) => s.magneticSnap);
   const brushRadiusPx = useStudioStore((s) => s.brushRadiusPx);
 
-  const cursorPx = useStudioStore((s) => s.cursorPx);
-  const cursorSnapPx = useStudioStore((s) => s.cursorSnapPx);
+  // Targeted selectors: only subscribe CanvasStage to cursor/fit/heatmap slices when
+  // the canvas actually renders them, avoiding redundant full-canvas redraws on mouse move.
+  const cursorPx = useStudioStore((s) => {
+    const needsCursor =
+      s.extendedCrosshair ||
+      s.activeTool === 'mask-brush' ||
+      s.activeTool === 'mask-eraser' ||
+      s.activeTool === 'erase-points' ||
+      s.activeTool === 'mask-lasso' ||
+      s.activeMeasureVertices.length > 0 ||
+      (s.activeTool === 'manual-point' && s.magneticSnap && s.cursorSnapPx !== null);
+    return needsCursor ? s.cursorPx : null;
+  });
+  const cursorSnapPx = useStudioStore((s) =>
+    s.activeTool === 'manual-point' && s.magneticSnap ? s.cursorSnapPx : null,
+  );
   const selectedPinId = useStudioStore((s) => s.selectedPinId);
   const selectedPointId = useStudioStore((s) => s.selectedPointId);
   const selectedPointIds = useStudioStore((s) => s.selectedPointIds);
@@ -504,9 +566,31 @@ export function CanvasStage() {
   const guidedWaypoints = useStudioStore((s) => s.guidedWaypoints);
   const guidedPreviewPath = useStudioStore((s) => s.guidedPreviewPath);
   const guidedPreviewPoints = useStudioStore((s) => s.guidedPreviewPoints);
-  const colorbarDraft = useStudioStore((s) => s.colorbarDraft);
-  const heatmapLineDraft = useStudioStore((s) => s.heatmapLineDraft);
-  const activeCurveFit = useStudioStore((s) => s.activeCurveFit);
+  const colorbarDraft = useStudioStore((s) => {
+    const ax =
+      s.project.axisSystems.find((a) => a.id === s.project.activeAxisSystemId) ??
+      s.project.axisSystems[0];
+    const visible =
+      s.activeInspectorTab === 'heatmap' ||
+      s.activeTool === 'colorbar' ||
+      s.activeTool === 'heatmap-line' ||
+      ax?.plotType === 'heatmap';
+    return visible ? s.colorbarDraft : null;
+  });
+  const heatmapLineDraft = useStudioStore((s) => {
+    const ax =
+      s.project.axisSystems.find((a) => a.id === s.project.activeAxisSystemId) ??
+      s.project.axisSystems[0];
+    const visible =
+      s.activeInspectorTab === 'heatmap' ||
+      s.activeTool === 'colorbar' ||
+      s.activeTool === 'heatmap-line' ||
+      ax?.plotType === 'heatmap';
+    return visible ? s.heatmapLineDraft : null;
+  });
+  const activeCurveFit = useStudioStore((s) =>
+    s.showVerificationOverlay ? s.activeCurveFit : null,
+  );
   const extractionAlgorithm = useStudioStore(
     (s) => s.project.extractionParams.algorithm,
   );
@@ -599,20 +683,37 @@ export function CanvasStage() {
   // Clear hover cues when switching tools or deselecting the active point
   useEffect(() => {
     if (activeTool !== 'pan') {
-      setHoverCurveCue(null);
+      updateHoverCurveCue(null);
     }
     if (activeTool !== 'pan' && activeTool !== 'error-bars') {
-      setHoverCursor('none');
+      updateHoverCursor('none');
     }
-  }, [activeTool]);
+  }, [activeTool, updateHoverCurveCue, updateHoverCursor]);
 
   useEffect(() => {
     if (activeTool === 'pan' && selectedPointId === null && !dragRef.current) {
-      setHoverCursor((prev) =>
-        prev === 'ns-resize' || prev === 'ew-resize' ? 'none' : prev,
-      );
+      if (hoverCursorRef.current === 'ns-resize' || hoverCursorRef.current === 'ew-resize') {
+        updateHoverCursor('none');
+      }
     }
-  }, [activeTool, selectedPointId]);
+  }, [activeTool, selectedPointId, updateHoverCursor]);
+
+  // Cancel any pending rAF / snap timer on unmount
+  useEffect(() => {
+    return () => {
+      if (pointerRafRef.current !== null) {
+        window.cancelAnimationFrame(pointerRafRef.current);
+        pointerRafRef.current = null;
+      }
+      if (snapTimerRef.current !== null) {
+        window.clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
+      pendingPointerRef.current = null;
+      pendingBrushSegmentsRef.current = [];
+      pendingEraseSegmentsRef.current = [];
+    };
+  }, []);
 
   // Spatial fit-to-view: reserves generous safe-area margins around top bar, assist banner, dock & inspector
   useEffect(() => {
@@ -665,44 +766,35 @@ export function CanvasStage() {
     return () => canvas.removeEventListener('wheel', onWheel);
   }, []);
 
-  const screenToImage = useCallback(
-    (clientX: number, clientY: number): PixelPoint => {
-      const rect = canvasRef.current?.getBoundingClientRect();
-      if (!rect) return { px: 0, py: 0 };
-      const sx = clientX - rect.left;
-      const sy = clientY - rect.top;
-      return {
-        px: (sx - panX) / zoom,
-        py: (sy - panY) / zoom,
-      };
-    },
-    [panX, panY, zoom],
-  );
+  const screenToImage = useCallback((clientX: number, clientY: number): PixelPoint => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return { px: 0, py: 0 };
+    const { panX: curPanX, panY: curPanY, zoom: curZoom } = useStudioStore.getState();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    return {
+      px: (sx - curPanX) / curZoom,
+      py: (sy - curPanY) / curZoom,
+    };
+  }, []);
 
-  const sampleRgbAt = useCallback(
-    (pt: PixelPoint): RgbColor | null => {
-      if (!processedImageData) return null;
-      const ix = Math.floor(pt.px);
-      const iy = Math.floor(pt.py);
-      if (
-        ix < 0 ||
-        iy < 0 ||
-        ix >= processedImageData.width ||
-        iy >= processedImageData.height
-      ) {
-        return null;
-      }
-      const idx = (iy * processedImageData.width + ix) * 4;
-      return {
-        r: processedImageData.data[idx] ?? 0,
-        g: processedImageData.data[idx + 1] ?? 0,
-        b: processedImageData.data[idx + 2] ?? 0,
-      };
-    },
-    [processedImageData],
-  );
+  const sampleRgbAt = useCallback((pt: PixelPoint): RgbColor | null => {
+    const imgData = useStudioStore.getState().processedImageData;
+    if (!imgData) return null;
+    const ix = Math.floor(pt.px);
+    const iy = Math.floor(pt.py);
+    if (ix < 0 || iy < 0 || ix >= imgData.width || iy >= imgData.height) {
+      return null;
+    }
+    const idx = (iy * imgData.width + ix) * 4;
+    return {
+      r: imgData.data[idx] ?? 0,
+      g: imgData.data[idx + 1] ?? 0,
+      b: imgData.data[idx + 2] ?? 0,
+    };
+  }, []);
 
-  // Cached warped coordinate grid overlay
+  // Cached warped coordinate grid overlay (never recomputed during pan/zoom/cursor moves)
   const gridLines = useMemo(() => {
     if (!showGridOverlay || !processedCanvas || !activeAxis.quality.isValid) return [];
     return generateGridOverlay(
@@ -713,24 +805,63 @@ export function CanvasStage() {
     );
   }, [showGridOverlay, processedCanvas, activeAxis, axisSystems]);
 
-  // Cached non-XOR mask overlay in Braun Signal Orange translucent wash
+  // Cached curve-fit pixel projection (never recomputed during pan/zoom/cursor moves)
+  const projectedCurveFitPoints = useMemo(() => {
+    if (!showVerificationOverlay || !activeCurveFit || !activeAxis.quality.isValid) {
+      return [];
+    }
+    const projected: PixelPoint[] = [];
+    for (const pt of activeCurveFit.curvePoints) {
+      const p = dataToPixel(activeAxis, pt.x, pt.y, undefined, axisSystems);
+      if (p !== null) projected.push(p);
+    }
+    return projected;
+  }, [showVerificationOverlay, activeCurveFit, activeAxis, axisSystems]);
+
+  const offInkSet = useMemo(
+    () => new Set(inkCheckReport?.offInkPointIds ?? []),
+    [inkCheckReport],
+  );
+  const multiSelectedSet = useMemo(
+    () => new Set(selectedPointIds),
+    [selectedPointIds],
+  );
+
+  // Cached non-XOR mask overlay in Braun Signal Orange translucent wash (reuses ImageData buffer)
   useEffect(() => {
     if (!maskBuffer || !processedImageData) {
       maskCanvasRef.current = null;
+      maskOverlayImageDataRef.current = null;
       return;
     }
-    if (maskCanvasVersionRef.current === maskVersion && maskCanvasRef.current) return;
+    if (!showMaskOverlay) return;
+    if (
+      maskCanvasVersionRef.current === maskVersion &&
+      maskCanvasThemeRef.current === theme &&
+      maskCanvasRef.current
+    ) {
+      return;
+    }
     const w = processedImageData.width;
     const h = processedImageData.height;
     if (maskBuffer.length !== w * h) return;
 
     const mc = maskCanvasRef.current ?? document.createElement('canvas');
-    mc.width = w;
-    mc.height = h;
+    if (mc.width !== w || mc.height !== h) {
+      mc.width = w;
+      mc.height = h;
+    }
     const mctx = mc.getContext('2d');
     if (!mctx) return;
 
-    const rgba = new Uint8ClampedArray(w * h * 4);
+    let overlayImg = maskOverlayImageDataRef.current;
+    if (!overlayImg || overlayImg.width !== w || overlayImg.height !== h) {
+      overlayImg = new ImageData(w, h);
+      maskOverlayImageDataRef.current = overlayImg;
+    }
+    const rgba = overlayImg.data;
+    rgba.fill(0);
+
     const r = theme === 'dark' ? 255 : 217;
     const g = theme === 'dark' ? 90 : 61;
     const b = theme === 'dark' ? 54 : 26;
@@ -744,10 +875,11 @@ export function CanvasStage() {
         rgba[o + 3] = a;
       }
     }
-    mctx.putImageData(new ImageData(rgba, w, h), 0, 0);
+    mctx.putImageData(overlayImg, 0, 0);
     maskCanvasRef.current = mc;
     maskCanvasVersionRef.current = maskVersion;
-  }, [maskBuffer, maskVersion, processedImageData, theme]);
+    maskCanvasThemeRef.current = theme;
+  }, [maskBuffer, maskVersion, processedImageData, theme, showMaskOverlay]);
 
   // Main 60fps spatial canvas rendering pass
   useEffect(() => {
@@ -757,8 +889,13 @@ export function CanvasStage() {
     if (!ctx) return;
 
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    canvas.width = stageSize.width * dpr;
-    canvas.height = stageSize.height * dpr;
+    const targetW = Math.max(1, Math.round(stageSize.width * dpr));
+    const targetH = Math.max(1, Math.round(stageSize.height * dpr));
+    // Avoid reallocating the GPU canvas backing store when dimensions are unchanged
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     // Clear transparent so .spatial-canvas-bg dotted surface shines through cleanly
@@ -936,8 +1073,6 @@ export function CanvasStage() {
     }
 
     // 7. Committed datasets (dual-halo Okabe-Ito / Paul Tol points + error bar caps)
-    const offInkSet = new Set(inkCheckReport?.offInkPointIds ?? []);
-    const multiSelectedSet = new Set(selectedPointIds);
     const marqueeBounds = marqueePreview
       ? {
           minX: Math.min(marqueePreview.start.px, marqueePreview.current.px),
@@ -1134,27 +1269,21 @@ export function CanvasStage() {
       }
     }
 
-    // 8. In-place Curve-Fit Verification Overlay projected back onto figure
-    if (showVerificationOverlay && activeCurveFit && activeAxis.quality.isValid) {
-      const projected = activeCurveFit.curvePoints
-        .map((pt) => dataToPixel(activeAxis, pt.x, pt.y, undefined, axisSystems))
-        .filter((p): p is PixelPoint => p !== null);
-
-      if (projected.length > 1) {
-        ctx.save();
-        ctx.beginPath();
-        projected.forEach((p, idx) => {
-          if (idx === 0) ctx.moveTo(toSX(p.px), toSY(p.py));
-          else ctx.lineTo(toSX(p.px), toSY(p.py));
-        });
-        ctx.strokeStyle = haloColor;
-        ctx.lineWidth = 4.5;
-        ctx.stroke();
-        ctx.strokeStyle = signalOrange;
-        ctx.lineWidth = 2.25;
-        ctx.stroke();
-        ctx.restore();
-      }
+    // 8. In-place Curve-Fit Verification Overlay projected back onto figure (memoized)
+    if (showVerificationOverlay && projectedCurveFitPoints.length > 1) {
+      ctx.save();
+      ctx.beginPath();
+      projectedCurveFitPoints.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(toSX(p.px), toSY(p.py));
+        else ctx.lineTo(toSX(p.px), toSY(p.py));
+      });
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = 4.5;
+      ctx.stroke();
+      ctx.strokeStyle = signalOrange;
+      ctx.lineWidth = 2.25;
+      ctx.stroke();
+      ctx.restore();
     }
 
     // 9. Calibration pins & geometric guides (Braun Signal Orange active reticles)
@@ -1493,10 +1622,11 @@ export function CanvasStage() {
 
     // 10. Colorbar strip & 1D line cut handles
     if (
-      activeInspectorTab === 'heatmap' ||
-      activeTool === 'colorbar' ||
-      activeTool === 'heatmap-line' ||
-      activeAxis.plotType === 'heatmap'
+      colorbarDraft &&
+      (activeInspectorTab === 'heatmap' ||
+        activeTool === 'colorbar' ||
+        activeTool === 'heatmap-line' ||
+        activeAxis.plotType === 'heatmap')
     ) {
       const s = colorbarDraft.start;
       const e = colorbarDraft.end;
@@ -1559,7 +1689,7 @@ export function CanvasStage() {
       }
       ctx.restore();
 
-      if (heatmapLineDraft.start && heatmapLineDraft.end) {
+      if (heatmapLineDraft && heatmapLineDraft.start && heatmapLineDraft.end) {
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(toSX(heatmapLineDraft.start.px), toSY(heatmapLineDraft.start.py));
@@ -1834,13 +1964,12 @@ export function CanvasStage() {
     datasets,
     activeDatasetId,
     selectedPointId,
-    selectedPointIds,
+    multiSelectedSet,
     activeTool,
     extractionAlgorithm,
     showVerificationOverlay,
-    activeCurveFit,
+    projectedCurveFitPoints,
     activeAxis,
-    axisSystems,
     selectedPinId,
     activeInspectorTab,
     colorbarDraft,
@@ -1857,17 +1986,19 @@ export function CanvasStage() {
     altHeld,
     brushRadiusPx,
     extendedCrosshair,
-    inkCheckReport,
+    offInkSet,
     detectedPlotBoxOffer,
   ]);
 
   const hitTestPin = (imgPt: PixelPoint): string | null => {
-    const clickSX = imgPt.px * zoom + panX;
-    const clickSY = imgPt.py * zoom + panY;
+    const state = useStudioStore.getState();
+    const curAxis = getActiveAxis(state);
+    const clickSX = imgPt.px * state.zoom + state.panX;
+    const clickSY = imgPt.py * state.zoom + state.panY;
     const layouts =
-      pinBadgeLayoutsRef.current.length === activeAxis.pins.length
+      pinBadgeLayoutsRef.current.length === curAxis.pins.length
         ? pinBadgeLayoutsRef.current
-        : computePinBadgeLayouts(activeAxis.pins, zoom, panX, panY, null);
+        : computePinBadgeLayouts(curAxis.pins, state.zoom, state.panX, state.panY, null);
 
     // 1. Check staggered badge rectangles first so co-located X1/Y1 pins are 100% individually clickable
     for (let i = layouts.length - 1; i >= 0; i--) {
@@ -1893,9 +2024,10 @@ export function CanvasStage() {
   };
 
   const hitTestPoint = (imgPt: PixelPoint): DigitizedPoint | null => {
-    const ds = getActiveDataset(useStudioStore.getState());
+    const state = useStudioStore.getState();
+    const ds = getActiveDataset(state);
     if (!ds.visible) return null;
-    const tol = 10 / zoom;
+    const tol = 10 / state.zoom;
     let best: DigitizedPoint | null = null;
     let bestDist = Infinity;
     for (let i = ds.points.length - 1; i >= 0; i--) {
@@ -1917,7 +2049,7 @@ export function CanvasStage() {
     if (activeHit) {
       return { datasetId: state.project.activeDatasetId, point: activeHit };
     }
-    const tol = 10 / zoom;
+    const tol = 10 / state.zoom;
     let best: { datasetId: string; point: DigitizedPoint } | null = null;
     let bestDist = Infinity;
     for (let dIdx = state.project.datasets.length - 1; dIdx >= 0; dIdx--) {
@@ -1950,7 +2082,7 @@ export function CanvasStage() {
     if (onlySelected && !state.selectedPointId) return null;
 
     const radiusScreenPx = options?.radiusScreenPx ?? (onlySelected ? 8 : 11);
-    const tol = radiusScreenPx / zoom;
+    const tol = radiusScreenPx / state.zoom;
 
     let bestHit: { pointId: string; edge: ErrorBarEdge } | null = null;
     let bestCapDist = Infinity;
@@ -2015,6 +2147,14 @@ export function CanvasStage() {
 
   const onPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!processedCanvas) return;
+    if (pointerRafRef.current !== null) {
+      window.cancelAnimationFrame(pointerRafRef.current);
+      pointerRafRef.current = null;
+    }
+    pendingPointerRef.current = null;
+    pendingBrushSegmentsRef.current = [];
+    pendingEraseSegmentsRef.current = [];
+
     const canvas = canvasRef.current;
     canvas?.setPointerCapture(e.pointerId);
 
@@ -2024,8 +2164,8 @@ export function CanvasStage() {
     // Right-click drag, middle-click drag, or Space+drag pans smoothly in ANY tool
     if (e.button === 2 || e.button === 1 || spaceHeldRef.current) {
       if (e.button === 2) setIsRightPanning(true);
-      setHoverCurveCue(null);
-      setHoverCursor('none');
+      updateHoverCurveCue(null);
+      updateHoverCursor('none');
       dragRef.current = {
         kind: 'pan',
         startClientX: e.clientX,
@@ -2116,7 +2256,7 @@ export function CanvasStage() {
       if (hitCap) {
         state.setSelectedPinId(null);
         state.setSelectedPointId(hitCap.pointId);
-        setHoverCursor(
+        updateHoverCursor(
           hitCap.edge === 'yTopPy' || hitCap.edge === 'yBottomPy'
             ? 'ns-resize'
             : 'ew-resize',
@@ -2135,7 +2275,7 @@ export function CanvasStage() {
       if (hitPt) {
         state.setSelectedPinId(null);
         state.setSelectedPointId(hitPt.id);
-        setHoverCursor('pointer');
+        updateHoverCursor('pointer');
         if (!hitPt.errPx) {
           state.pushHistorySnapshot('Add error bars');
           state.updatePointErrorBarPx(hitPt.id, 'yTopPy', hitPt.py - 18, false);
@@ -2241,8 +2381,8 @@ export function CanvasStage() {
     if (e.shiftKey) {
       state.setSelectedPinId(null);
       state.setSelectedPointId(null);
-      setHoverCurveCue(null);
-      setHoverCursor('none');
+      updateHoverCurveCue(null);
+      updateHoverCursor('none');
       dragRef.current = { kind: 'marquee', start: imgPt, current: imgPt };
       setMarqueePreview({ start: imgPt, current: imgPt });
       return;
@@ -2252,8 +2392,8 @@ export function CanvasStage() {
     if (pinId) {
       state.setSelectedPointId(null);
       state.setSelectedPinId(pinId);
-      setHoverCurveCue(null);
-      setHoverCursor('pointer');
+      updateHoverCurveCue(null);
+      updateHoverCursor('pointer');
       dragRef.current = {
         kind: 'pin',
         pinId,
@@ -2270,8 +2410,8 @@ export function CanvasStage() {
       }
       state.setSelectedPinId(null);
       state.setSelectedPointId(ptHit.point.id);
-      setHoverCurveCue(null);
-      setHoverCursor('pointer');
+      updateHoverCurveCue(null);
+      updateHoverCursor('pointer');
       dragRef.current = {
         kind: 'point',
         pointId: ptHit.point.id,
@@ -2284,8 +2424,8 @@ export function CanvasStage() {
     const errHit = hitTestErrorBarHandle(imgPt, { onlySelected: true });
     if (errHit) {
       state.setSelectedPinId(null);
-      setHoverCurveCue(null);
-      setHoverCursor(
+      updateHoverCurveCue(null);
+      updateHoverCursor(
         errHit.edge === 'yTopPy' || errHit.edge === 'yBottomPy'
           ? 'ns-resize'
           : 'ew-resize',
@@ -2332,30 +2472,68 @@ export function CanvasStage() {
     };
   };
 
-  const onPointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!processedCanvas) return;
+  const flushPendingPointerFrame = () => {
+    if (pointerRafRef.current !== null) {
+      window.cancelAnimationFrame(pointerRafRef.current);
+      pointerRafRef.current = null;
+    }
+
     const state = useStudioStore.getState();
-    const imgPt = screenToImage(e.clientX, e.clientY);
+    if (!state.processedCanvas) {
+      pendingPointerRef.current = null;
+      pendingBrushSegmentsRef.current = [];
+      pendingEraseSegmentsRef.current = [];
+      return;
+    }
+
+    // 1. Flush any batched mask brush segments in a single store/buffer update per frame
+    const brushSegs = pendingBrushSegmentsRef.current;
+    if (brushSegs.length > 0) {
+      pendingBrushSegmentsRef.current = [];
+      state.applyMaskBrushSegments(brushSegs, brushSegs[0]!.erase, false);
+    }
+
+    // 2. Flush any batched swipe-eraser segments
+    const eraseSegs = pendingEraseSegmentsRef.current;
+    if (eraseSegs.length > 0) {
+      pendingEraseSegmentsRef.current = [];
+      const activeDrag = dragRef.current;
+      if (activeDrag && activeDrag.kind === 'erase-points') {
+        const radiusImgPx = ERASE_POINT_RADIUS_SCREEN_PX / state.zoom;
+        for (let i = 0; i < eraseSegs.length; i++) {
+          const seg = eraseSegs[i]!;
+          erasePointsAlongSegment(seg.from, seg.to, radiusImgPx, activeDrag);
+        }
+      }
+    }
+
+    const pending = pendingPointerRef.current;
+    if (!pending) return;
+    pendingPointerRef.current = null;
+
+    const { clientX, clientY, altKey } = pending;
+    const latestState = useStudioStore.getState();
+    const imgPt = screenToImage(clientX, clientY);
     const rgb = sampleRgbAt(imgPt);
 
     const preserveSnap =
-      state.activeTool === 'manual-point' &&
-      state.magneticSnap &&
-      !e.altKey &&
-      state.cursorSnapPx !== null &&
+      latestState.activeTool === 'manual-point' &&
+      latestState.magneticSnap &&
+      !altKey &&
+      latestState.cursorSnapPx !== null &&
       Math.hypot(
-        imgPt.px - state.cursorSnapPx.px,
-        imgPt.py - state.cursorSnapPx.py,
+        imgPt.px - latestState.cursorSnapPx.px,
+        imgPt.py - latestState.cursorSnapPx.py,
       ) <= 14
-        ? state.cursorSnapPx
+        ? latestState.cursorSnapPx
         : null;
 
-    state.setCursorTelemetry(imgPt, rgb, preserveSnap);
+    latestState.setCursorTelemetry(imgPt, rgb, preserveSnap);
 
     if (
-      state.activeTool === 'manual-point' &&
-      state.magneticSnap &&
-      !e.altKey &&
+      latestState.activeTool === 'manual-point' &&
+      latestState.magneticSnap &&
+      !altKey &&
       !dragRef.current
     ) {
       if (snapTimerRef.current === null) {
@@ -2370,7 +2548,9 @@ export function CanvasStage() {
             return;
           }
           const queryCursor = latest.cursorPx;
+          const reqSeq = ++snapRequestSeqRef.current;
           void runSnapMarker(queryCursor).then((snapped) => {
+            if (snapRequestSeqRef.current !== reqSeq) return;
             const cur = useStudioStore.getState();
             if (
               cur.cursorPx &&
@@ -2384,83 +2564,86 @@ export function CanvasStage() {
               cur.setCursorTelemetry(cur.cursorPx, cur.cursorRgb, snapped);
             }
           });
-        }, 35);
+        }, 24);
       }
-    } else if (state.cursorSnapPx !== null) {
-      state.setCursorTelemetry(imgPt, rgb, null);
     }
 
     const drag = dragRef.current;
     if (!drag) {
       // Hover detection for interactive pins, points, error-bar handles, and click-on-curve tracing
-      if (state.activeTool === 'pan' && !spaceHeldRef.current) {
+      if (latestState.activeTool === 'pan' && !spaceHeldRef.current) {
         if (hitTestPin(imgPt) !== null || hitTestAnyVisiblePoint(imgPt) !== null) {
-          setHoverCursor('pointer');
-          setHoverCurveCue(null);
+          updateHoverCursor('pointer');
+          updateHoverCurveCue(null);
         } else {
           const errHit = hitTestErrorBarHandle(imgPt, { onlySelected: true });
           if (errHit) {
-            setHoverCursor(
+            updateHoverCursor(
               errHit.edge === 'yTopPy' || errHit.edge === 'yBottomPy'
                 ? 'ns-resize'
                 : 'ew-resize',
             );
-            setHoverCurveCue(null);
+            updateHoverCurveCue(null);
           } else {
-            setHoverCursor('none');
-            if (activeAxis.quality.isValid && activeAxis.plotType !== 'heatmap') {
+            updateHoverCursor('none');
+            const curAxis = getActiveAxis(latestState);
+            if (curAxis.quality.isValid && curAxis.plotType !== 'heatmap') {
               const curveRgb = sampleClickableInkRgb(
                 imgPt,
-                state.processedImageData,
-                state.detectedBackgroundRgb,
+                latestState.processedImageData,
+                latestState.detectedBackgroundRgb,
                 false,
               );
               const rect = canvasRef.current?.getBoundingClientRect();
               if (curveRgb && rect) {
-                setHoverCurveCue({
-                  sx: e.clientX - rect.left,
-                  sy: e.clientY - rect.top,
+                updateHoverCurveCue({
+                  sx: clientX - rect.left,
+                  sy: clientY - rect.top,
                   rgb: curveRgb,
                 });
               } else {
-                setHoverCurveCue(null);
+                updateHoverCurveCue(null);
               }
             } else {
-              setHoverCurveCue(null);
+              updateHoverCurveCue(null);
             }
           }
         }
-      } else if (state.activeTool === 'error-bars' && !spaceHeldRef.current) {
-        setHoverCurveCue(null);
+      } else if (latestState.activeTool === 'error-bars' && !spaceHeldRef.current) {
+        updateHoverCurveCue(null);
         const errHit = hitTestErrorBarHandle(imgPt, { onlySelected: false });
         if (errHit) {
-          setHoverCursor(
+          updateHoverCursor(
             errHit.edge === 'yTopPy' || errHit.edge === 'yBottomPy'
               ? 'ns-resize'
               : 'ew-resize',
           );
         } else if (hitTestPoint(imgPt) !== null) {
-          setHoverCursor('pointer');
+          updateHoverCursor('pointer');
         } else {
-          setHoverCursor('none');
+          updateHoverCursor('none');
         }
       } else {
-        setHoverCursor('none');
-        setHoverCurveCue(null);
+        updateHoverCursor('none');
+        updateHoverCurveCue(null);
       }
       return;
     }
 
     switch (drag.kind) {
       case 'pan': {
-        const dx = e.clientX - drag.startClientX;
-        const dy = e.clientY - drag.startClientY;
+        const dx = clientX - drag.startClientX;
+        const dy = clientY - drag.startClientY;
         if (Math.hypot(dx, dy) >= 4) {
           drag.moved = true;
-          setHoverCurveCue(null);
+          updateHoverCurveCue(null);
         }
         if (drag.moved || !drag.clickedInkRgb) {
-          state.setViewport(state.zoom, drag.startPanX + dx, drag.startPanY + dy);
+          latestState.setViewport(
+            latestState.zoom,
+            drag.startPanX + dx,
+            drag.startPanY + dy,
+          );
         }
         break;
       }
@@ -2470,61 +2653,55 @@ export function CanvasStage() {
         break;
       }
       case 'erase-points': {
-        erasePointsAlongSegment(
-          drag.last,
-          imgPt,
-          ERASE_POINT_RADIUS_SCREEN_PX / state.zoom,
-          drag,
-        );
-        drag.last = imgPt;
+        // Already flushed above from pendingEraseSegmentsRef
         break;
       }
       case 'pin': {
         if (
           !drag.historyRecorded &&
-          Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) < 2
+          Math.hypot(clientX - drag.startClientX, clientY - drag.startClientY) < 2
         ) {
           break;
         }
         if (!drag.historyRecorded) {
           drag.historyRecorded = true;
-          state.pushHistorySnapshot('Move calibration pin');
+          latestState.pushHistorySnapshot('Move calibration pin');
         }
-        state.moveCalibrationPin(drag.pinId, imgPt.px, imgPt.py, false);
+        latestState.moveCalibrationPin(drag.pinId, imgPt.px, imgPt.py, false);
         break;
       }
       case 'point': {
         if (
           !drag.historyRecorded &&
-          Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) < 2
+          Math.hypot(clientX - drag.startClientX, clientY - drag.startClientY) < 2
         ) {
           break;
         }
         if (!drag.historyRecorded) {
           drag.historyRecorded = true;
-          state.pushHistorySnapshot('Move point');
+          latestState.pushHistorySnapshot('Move point');
         }
-        state.moveDigitizedPoint(drag.pointId, imgPt.px, imgPt.py, false);
+        latestState.moveDigitizedPoint(drag.pointId, imgPt.px, imgPt.py, false);
         break;
       }
       case 'errorbar': {
         if (
           !drag.historyRecorded &&
-          Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) < 2
+          Math.hypot(clientX - drag.startClientX, clientY - drag.startClientY) < 2
         ) {
           break;
         }
         if (!drag.historyRecorded) {
           drag.historyRecorded = true;
-          state.pushHistorySnapshot('Adjust error bar');
+          latestState.pushHistorySnapshot('Adjust error bar');
         }
         const coord =
           drag.edge === 'yTopPy' || drag.edge === 'yBottomPy' ? imgPt.py : imgPt.px;
-        state.updatePointErrorBarPx(drag.pointId, drag.edge, coord, false);
+        latestState.updatePointErrorBarPx(drag.pointId, drag.edge, coord, false);
         break;
       }
       case 'colorbar': {
-        state.updateColorbarDraft(
+        latestState.updateColorbarDraft(
           drag.endpoint === 'start' ? { start: imgPt } : { end: imgPt },
         );
         break;
@@ -2536,19 +2713,68 @@ export function CanvasStage() {
         break;
       }
       case 'brush-mask': {
-        state.applyMaskBrushStroke(drag.last, imgPt, drag.erase, false);
-        drag.last = imgPt;
+        // Already flushed above from pendingBrushSegmentsRef
         break;
       }
       case 'heatmap-line': {
         drag.current = imgPt;
-        state.setHeatmapLineDraft({ start: drag.start, end: imgPt });
+        latestState.setHeatmapLineDraft({ start: drag.start, end: imgPt });
         break;
       }
     }
   };
 
+  const onPointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!processedCanvas) return;
+
+    const drag = dragRef.current;
+    if (drag) {
+      if (drag.kind === 'pan' && !drag.moved) {
+        if (Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) >= 4) {
+          drag.moved = true;
+        }
+      } else if (drag.kind === 'brush-mask') {
+        const imgPt = screenToImage(e.clientX, e.clientY);
+        pendingBrushSegmentsRef.current.push({
+          from: drag.last,
+          to: imgPt,
+          erase: drag.erase,
+        });
+        drag.last = imgPt;
+      } else if (drag.kind === 'erase-points') {
+        const imgPt = screenToImage(e.clientX, e.clientY);
+        pendingEraseSegmentsRef.current.push({ from: drag.last, to: imgPt });
+        drag.last = imgPt;
+      }
+    }
+
+    pendingPointerRef.current = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      altKey: e.altKey,
+    };
+
+    if (pointerRafRef.current === null) {
+      pointerRafRef.current = window.requestAnimationFrame(() => {
+        pointerRafRef.current = null;
+        flushPendingPointerFrame();
+      });
+    }
+  };
+
   const onPointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    // Synchronously flush any queued rAF drag/brush/erase updates before committing pointerup
+    if (
+      pendingPointerRef.current !== null ||
+      pendingBrushSegmentsRef.current.length > 0 ||
+      pendingEraseSegmentsRef.current.length > 0
+    ) {
+      flushPendingPointerFrame();
+    } else if (pointerRafRef.current !== null) {
+      window.cancelAnimationFrame(pointerRafRef.current);
+      pointerRafRef.current = null;
+    }
+
     const drag = dragRef.current;
     dragRef.current = null;
     if (isRightPanning) setIsRightPanning(false);
@@ -2738,8 +2964,18 @@ export function CanvasStage() {
         onDoubleClick={onDoubleClick}
         onContextMenu={(e) => e.preventDefault()}
         onPointerLeave={() => {
-          setHoverCurveCue(null);
-          setHoverCursor('none');
+          if (pointerRafRef.current !== null) {
+            window.cancelAnimationFrame(pointerRafRef.current);
+            pointerRafRef.current = null;
+          }
+          if (snapTimerRef.current !== null) {
+            window.clearTimeout(snapTimerRef.current);
+            snapTimerRef.current = null;
+          }
+          snapRequestSeqRef.current += 1;
+          pendingPointerRef.current = null;
+          updateHoverCurveCue(null);
+          updateHoverCursor('none');
           useStudioStore.getState().setCursorTelemetry(null, null, null);
         }}
         className={`block h-full w-full touch-none ${cursorClass}`}

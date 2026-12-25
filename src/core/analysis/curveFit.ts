@@ -4,11 +4,14 @@ import type {
   FitModelType,
   FitParameter,
 } from '../../types/domain.ts';
+import { compileCustomFormula } from './formulaParser.ts';
 
 interface FitDatum {
   id: string;
   x: number;
   y: number;
+  /** Weight = 1 / sigma^2 (1 for unweighted OLS) */
+  w: number;
 }
 
 interface FitDomainBounds {
@@ -23,7 +26,42 @@ interface NonlinearModelSpec {
   jacobianRow(x: number, p: readonly number[]): number[];
   initialGuesses(data: readonly FitDatum[]): number[][];
   formatEquation(p: readonly number[]): string;
+  formatLatex?(p: readonly number[]): string;
   clampParams?(p: number[], bounds: FitDomainBounds): number[];
+}
+
+function approxT975(dof: number): number {
+  if (dof <= 0) return 1.96;
+  if (dof === 1) return 12.706;
+  if (dof === 2) return 4.303;
+  if (dof === 3) return 3.182;
+  if (dof === 4) return 2.776;
+  if (dof === 5) return 2.571;
+  if (dof <= 8) return 2.306;
+  if (dof <= 12) return 2.179;
+  if (dof <= 20) return 2.086;
+  if (dof <= 30) return 2.042;
+  return 1.96 + 2.4 / dof;
+}
+
+function evalBandHalfWidth(jRow: readonly number[], cov: readonly (readonly number[])[] | null, tCrit: number): number {
+  if (!cov) return Number.NaN;
+  const m = jRow.length;
+  let variance = 0;
+  for (let a = 0; a < m; a++) {
+    const ja = jRow[a] ?? 0;
+    const row = cov[a];
+    if (!row || !Number.isFinite(ja)) continue;
+    for (let b = 0; b < m; b++) {
+      const jb = jRow[b] ?? 0;
+      const c = row[b] ?? 0;
+      if (Number.isFinite(jb) && Number.isFinite(c)) {
+        variance += ja * c * jb;
+      }
+    }
+  }
+  if (!Number.isFinite(variance) || variance < 0) return 0;
+  return tCrit * Math.sqrt(variance);
 }
 
 function fmtCoeff(v: number): string {
@@ -216,31 +254,42 @@ function solveQrLeastSquares(
 function fitLinearExact(data: readonly FitDatum[]): {
   params: number[];
   stdErrors: number[];
+  covMatrix: number[][] | null;
   evalFn: (x: number) => number;
+  jacobianAt: (x: number) => number[];
   equationText: string;
+  latexEquation: string;
 } {
-  const X = data.map((d) => [d.x, 1]);
-  const y = data.map((d) => d.y);
+  const X = data.map((d) => {
+    const sw = Math.sqrt(d.w);
+    return [d.x * sw, sw];
+  });
+  const y = data.map((d) => d.y * Math.sqrt(d.w));
   const solved = solveQrLeastSquares(X, y);
   const a = solved?.beta[0] ?? 0;
-  const b = solved?.beta[1] ?? (y.reduce((acc, v) => acc + v, 0) / Math.max(1, y.length));
+  const b = solved?.beta[1] ?? (data.reduce((acc, d) => acc + d.y, 0) / Math.max(1, data.length));
 
   let sse = 0;
   for (const d of data) {
     const r = d.y - (a * d.x + b);
-    sse += r * r;
+    sse += d.w * r * r;
   }
   const dof = data.length - 2;
   const s2 = dof > 0 ? sse / dof : 0;
-  const cov = solved?.covUnscaled;
-  const seA = cov && dof > 0 ? Math.sqrt(Math.max(0, s2 * cov[0]![0]!)) : 0;
-  const seB = cov && dof > 0 ? Math.sqrt(Math.max(0, s2 * cov[1]![1]!)) : 0;
+  const cov = solved?.covUnscaled ?? null;
+  const covMatrix =
+    cov && dof > 0 ? cov.map((row) => row.map((v) => s2 * v)) : null;
+  const seA = covMatrix ? Math.sqrt(Math.max(0, covMatrix[0]![0]!)) : 0;
+  const seB = covMatrix ? Math.sqrt(Math.max(0, covMatrix[1]![1]!)) : 0;
 
   return {
     params: [a, b],
     stdErrors: [seA, seB],
+    covMatrix,
     evalFn: (x: number) => a * x + b,
+    jacobianAt: (x: number) => [x, 1],
     equationText: `y = ${fmtSigned(a, true)}*x${fmtSigned(b)}`,
+    latexEquation: `y = ${fmtSigned(a, true)}\\,x${fmtSigned(b)}`,
   };
 }
 
@@ -259,8 +308,11 @@ function fitPolynomialExact(
 ): {
   params: number[];
   stdErrors: number[];
+  covMatrix: number[][] | null;
   evalFn: (x: number) => number;
+  jacobianAt: (x: number) => number[];
   equationText: string;
+  latexEquation: string;
 } {
   const d = Math.max(1, Math.min(6, Math.min(degree, data.length - 1)));
   const p = d + 1;
@@ -275,15 +327,16 @@ function fitPolynomialExact(
   const xScale = xSpan > 1e-12 ? xSpan : 1;
 
   const X = data.map((pt) => {
+    const sw = Math.sqrt(pt.w);
     const u = (pt.x - xMean) / xScale;
     const row = new Array<number>(p);
-    row[0] = 1;
+    row[0] = sw;
     for (let k = 1; k < p; k++) {
       row[k] = row[k - 1]! * u;
     }
     return row;
   });
-  const y = data.map((pt) => pt.y);
+  const y = data.map((pt) => pt.y * Math.sqrt(pt.w));
   const solved = solveQrLeastSquares(X, y);
   const uCoeffs = solved?.beta ?? new Array<number>(p).fill(0);
 
@@ -319,14 +372,16 @@ function fitPolynomialExact(
   let sse = 0;
   for (const pt of data) {
     const r = pt.y - evalFn(pt.x);
-    sse += r * r;
+    sse += pt.w * r * r;
   }
   const dof = data.length - p;
   const s2 = dof > 0 ? sse / dof : 0;
 
   const stdErrors = new Array<number>(p).fill(0);
+  let covUFull: number[][] | null = null;
   if (solved?.covUnscaled && dof > 0) {
     const covU = solved.covUnscaled;
+    covUFull = covU.map((row) => row.map((v) => s2 * v));
     for (let j = 0; j < p; j++) {
       let variance = 0;
       for (let k = 0; k < p; k++) {
@@ -338,24 +393,42 @@ function fitPolynomialExact(
     }
   }
 
+  // Evaluate Jacobian in well-conditioned scaled coordinate u to pair directly with covUFull
+  const jacobianAt = (x: number): number[] => {
+    const u = (x - xMean) / xScale;
+    const row = new Array<number>(p);
+    row[0] = 1;
+    for (let k = 1; k < p; k++) {
+      row[k] = row[k - 1]! * u;
+    }
+    return row;
+  };
+
   const terms: string[] = [];
+  const latexTerms: string[] = [];
   for (let j = d; j >= 0; j--) {
     const coeff = params[j]!;
     const signStr = fmtSigned(coeff, terms.length === 0);
     if (j === 0) {
       terms.push(signStr);
+      latexTerms.push(signStr);
     } else if (j === 1) {
       terms.push(`${signStr}*x`);
+      latexTerms.push(`${signStr}\\,x`);
     } else {
       terms.push(`${signStr}*x^${j}`);
+      latexTerms.push(`${signStr}\\,x^{${j}}`);
     }
   }
 
   return {
     params,
     stdErrors,
+    covMatrix: covUFull,
     evalFn,
+    jacobianAt,
     equationText: `y = ${terms.join('')}`,
+    latexEquation: `y = ${latexTerms.join('')}`,
   };
 }
 
@@ -369,7 +442,7 @@ function computeSse(
     const yHat = evalFn(d.x, params);
     if (!Number.isFinite(yHat)) return Number.POSITIVE_INFINITY;
     const r = d.y - yHat;
-    sse += r * r;
+    sse += d.w * r * r;
   }
   return sse;
 }
@@ -386,6 +459,7 @@ function runLevenbergMarquardt(
   converged: boolean;
   iterations: number;
   stdErrors: number[];
+  covMatrix: number[][] | null;
 } {
   const m = initial.length;
   let params = spec.clampParams ? spec.clampParams(initial.slice(), bounds) : initial.slice();
@@ -401,15 +475,16 @@ function runLevenbergMarquardt(
     for (const d of data) {
       const yHat = spec.evalFn(d.x, params);
       const r = d.y - yHat;
+      const w = d.w;
       const row = spec.jacobianRow(d.x, params);
       for (let a = 0; a < m; a++) {
         const ja = row[a] ?? 0;
         if (!Number.isFinite(ja)) continue;
-        jtr[a] = jtr[a]! + ja * r;
+        jtr[a] = jtr[a]! + w * ja * r;
         for (let b = a; b < m; b++) {
           const jb = row[b] ?? 0;
           if (!Number.isFinite(jb)) continue;
-          jtj[a]![b] = jtj[a]![b]! + ja * jb;
+          jtj[a]![b] = jtj[a]![b]! + w * ja * jb;
         }
       }
     }
@@ -488,10 +563,11 @@ function runLevenbergMarquardt(
   // Compute covariance-derived parameter standard errors at converged solution
   const jtj: number[][] = Array.from({ length: m }, () => new Array<number>(m).fill(0));
   for (const d of data) {
+    const w = d.w;
     const row = spec.jacobianRow(d.x, params);
     for (let a = 0; a < m; a++) {
       for (let b = 0; b < m; b++) {
-        jtj[a]![b] = jtj[a]![b]! + (row[a] ?? 0) * (row[b] ?? 0);
+        jtj[a]![b] = jtj[a]![b]! + w * (row[a] ?? 0) * (row[b] ?? 0);
       }
     }
   }
@@ -499,13 +575,15 @@ function runLevenbergMarquardt(
   const s2 = dof > 0 ? sse / dof : 0;
   const inv = invertMatrix(jtj);
   const stdErrors = new Array<number>(m).fill(0);
+  let covMatrix: number[][] | null = null;
   if (inv && dof > 0) {
+    covMatrix = inv.map((row) => row.map((v) => s2 * v));
     for (let a = 0; a < m; a++) {
-      stdErrors[a] = Math.sqrt(Math.max(0, s2 * inv[a]![a]!));
+      stdErrors[a] = Math.sqrt(Math.max(0, covMatrix[a]![a]!));
     }
   }
 
-  return { params, sse, converged, iterations: iter, stdErrors };
+  return { params, sse, converged, iterations: iter, stdErrors, covMatrix };
 }
 
 function safeExp(v: number): number {
@@ -768,7 +846,7 @@ const EXPONENTIAL_SPEC: NonlinearModelSpec = {
     const allNeg = sorted.every((d) => d.y < 0);
     if (allPos || allNeg) {
       const sign = allPos ? 1 : -1;
-      const logData = sorted.map((d) => ({ id: d.id, x: d.x, y: Math.log(sign * d.y) }));
+      const logData = sorted.map((d) => ({ id: d.id, x: d.x, y: Math.log(sign * d.y), w: 1 }));
       const lin = fitLinearExact(logData);
       const k = lin.params[0]!;
       const A = sign * safeExp(lin.params[1]!);
@@ -785,6 +863,7 @@ const EXPONENTIAL_SPEC: NonlinearModelSpec = {
     return guesses;
   },
   formatEquation: (p) => `y = ${fmtSigned(p[0]!, true)}*exp(${fmtCoeff(p[1]!)}*x)${fmtSigned(p[2]!)}`,
+  formatLatex: (p) => `y = ${fmtSigned(p[0]!, true)}\\,e^{${fmtCoeff(p[1]!)}\\,x}${fmtSigned(p[2]!)}`,
 };
 
 const POWER_SPEC: NonlinearModelSpec = {
@@ -811,6 +890,7 @@ const POWER_SPEC: NonlinearModelSpec = {
           id: d.id,
           x: Math.log(d.x),
           y: Math.log(sign * d.y),
+          w: 1,
         }));
         const lin = fitLinearExact(logData);
         const b = lin.params[0]!;
@@ -824,6 +904,7 @@ const POWER_SPEC: NonlinearModelSpec = {
     return guesses;
   },
   formatEquation: (p) => `y = ${fmtSigned(p[0]!, true)}*x^(${fmtCoeff(p[1]!)})`,
+  formatLatex: (p) => `y = ${fmtSigned(p[0]!, true)}\\,x^{${fmtCoeff(p[1]!)}}`,
 };
 
 const GAUSSIAN_SPEC: NonlinearModelSpec = {
@@ -875,6 +956,8 @@ const GAUSSIAN_SPEC: NonlinearModelSpec = {
   },
   formatEquation: (p) =>
     `y = ${fmtSigned(p[0]!, true)}*exp(-(x - ${fmtCoeff(p[1]!)})^2 / (2*${fmtCoeff(p[2]!)}^2))${fmtSigned(p[3]!)}`,
+  formatLatex: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}\\,\\exp\\!\\left(-\\frac{(x - ${fmtCoeff(p[1]!)})^2}{2(${fmtCoeff(p[2]!)})^2}\\right)${fmtSigned(p[3]!)}`,
 };
 
 const LORENTZIAN_SPEC: NonlinearModelSpec = {
@@ -927,6 +1010,8 @@ const LORENTZIAN_SPEC: NonlinearModelSpec = {
   },
   formatEquation: (p) =>
     `y = ${fmtSigned(p[0]!, true)} / (1 + ((x - ${fmtCoeff(p[1]!)}) / ${fmtCoeff(p[2]!)})^2)${fmtSigned(p[3]!)}`,
+  formatLatex: (p) =>
+    `y = \\frac{${fmtSigned(p[0]!, true)}}{1 + \\left(\\frac{x - ${fmtCoeff(p[1]!)}}{${fmtCoeff(p[2]!)}}\\right)^2}${fmtSigned(p[3]!)}`,
 };
 
 const LOGISTIC_SPEC: NonlinearModelSpec = {
@@ -986,9 +1071,344 @@ const LOGISTIC_SPEC: NonlinearModelSpec = {
   },
   formatEquation: (p) =>
     `y = ${fmtSigned(p[3]!, true)} + ${fmtCoeff(p[0]!)} / (1 + exp(${fmtCoeff(-p[1]!)}*(x - ${fmtCoeff(p[2]!)})))`,
+  formatLatex: (p) =>
+    `y = ${fmtSigned(p[3]!, true)} + \\frac{${fmtCoeff(p[0]!)}}{1 + e^{${fmtCoeff(-p[1]!)}(x - ${fmtCoeff(p[2]!)})}}`,
 };
 
-function getNonlinearSpec(model: Exclude<FitModelType, 'linear' | 'polynomial'>): NonlinearModelSpec {
+const LN2 = Math.LN2;
+
+/**
+ * Pseudo-Voigt peak: y = A * [eta * L(x; x0, gamma) + (1 - eta) * G(x; x0, gamma)] + y0
+ * Standard spectroscopy lineshape (XRD, NMR/NQR, Raman, XPS) with shared HWHM gamma (FWHM = 2*gamma).
+ */
+const PSEUDO_VOIGT_SPEC: NonlinearModelSpec = {
+  paramNames: ['A', 'x0', 'gamma', 'eta', 'y0'],
+  evalFn: (x, p) => {
+    const u = (x - p[1]!) / p[2]!;
+    const u2 = u * u;
+    const L = 1 / (1 + u2);
+    const G = safeExp(-LN2 * u2);
+    const eta = p[3]!;
+    return p[0]! * (eta * L + (1 - eta) * G) + p[4]!;
+  },
+  jacobianRow: (x, p) => {
+    const A = p[0]!;
+    const x0 = p[1]!;
+    const g = p[2]!;
+    const eta = p[3]!;
+    const dx = x - x0;
+    const u = dx / g;
+    const u2 = u * u;
+    const inv1 = 1 / (1 + u2);
+    const G = safeExp(-LN2 * u2);
+    const mix = eta * inv1 + (1 - eta) * G;
+    const dLdu = -2 * u * inv1 * inv1;
+    const dGdu = -2 * LN2 * u * G;
+    const dMixDu = eta * dLdu + (1 - eta) * dGdu;
+    return [
+      mix,
+      A * dMixDu * (-1 / g),
+      A * dMixDu * (-u / g),
+      A * (inv1 - G),
+      1,
+    ];
+  },
+  clampParams: (p, bounds) => {
+    const out = p.slice();
+    const minW = Math.max(1e-6, 1e-4 * bounds.xSpan);
+    const maxW = Math.max(1e-3, 1.5 * bounds.xSpan);
+    out[1] = Math.max(
+      bounds.xMin - 0.5 * bounds.xSpan,
+      Math.min(bounds.xMax + 0.5 * bounds.xSpan, out[1]!),
+    );
+    out[2] = Math.max(minW, Math.min(maxW, Math.abs(out[2]!)));
+    out[3] = Math.max(0, Math.min(1, out[3]!));
+    return out;
+  },
+  initialGuesses: (data) => {
+    const sorted = data.slice().sort((a, b) => a.x - b.x);
+    const h = estimatePeakHeuristic(sorted);
+    const gamma = Math.max(h.fwhm / 2, 1e-4 * h.xSpan);
+    const vp = buildPeakVariableProjectionGuesses(
+      sorted,
+      (x, x0, g) => {
+        const u = (x - x0) / g;
+        const u2 = u * u;
+        return 0.5 / (1 + u2) + 0.5 * safeExp(-LN2 * u2);
+      },
+      [h.smoothedCenter, h.centroidCenter, h.center],
+      h.xMin,
+      h.xSpan,
+    );
+    return [
+      ...vp.map((g) => [g[0]!, g[1]!, g[2]!, 0.5, g[3]!]),
+      [h.amplitude, h.smoothedCenter, gamma, 0.5, h.baseline],
+      [h.amplitude, h.smoothedCenter, gamma, 0.2, h.baseline],
+      [h.amplitude, h.smoothedCenter, gamma, 0.85, h.baseline],
+    ];
+  },
+  formatEquation: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}*[${fmtCoeff(p[3]!)}*L + ${fmtCoeff(1 - p[3]!)}*G](x0=${fmtCoeff(p[1]!)}, FWHM=${fmtCoeff(2 * p[2]!)})` +
+    fmtSigned(p[4]!),
+  formatLatex: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}\\left[${fmtCoeff(p[3]!)}\\,L(x; ${fmtCoeff(p[1]!)}, ${fmtCoeff(p[2]!)}) + ${fmtCoeff(1 - p[3]!)}\\,G(x; ${fmtCoeff(p[1]!)}, ${fmtCoeff(p[2]!)})\\right]${fmtSigned(p[4]!)}`,
+};
+
+/**
+ * Stretched Exponential (Kohlrausch-Williams-Watts / KWW):
+ * y = A * exp(-((x - xShift) / tau)^beta) + y0 (with x >= 0, shift = 0).
+ * Widely used for NQR/NMR spin-lattice relaxation 1/T1 and glassy dynamics.
+ */
+const STRETCHED_EXP_SPEC: NonlinearModelSpec = {
+  paramNames: ['A', 'tau', 'beta', 'y0'],
+  evalFn: (x, p) => {
+    if (x < 0) return Number.NaN;
+    const tau = p[1]!;
+    const beta = p[2]!;
+    const u = x === 0 ? 0 : Math.pow(x / tau, beta);
+    return p[0]! * safeExp(-u) + p[3]!;
+  },
+  jacobianRow: (x, p) => {
+    if (x < 0) return [0, 0, 0, 1];
+    const A = p[0]!;
+    const tau = p[1]!;
+    const beta = p[2]!;
+    if (x === 0) return [1, 0, 0, 1];
+    const ratio = x / tau;
+    const u = Math.pow(ratio, beta);
+    const e = safeExp(-u);
+    return [
+      e,
+      A * e * (beta * u) / tau,
+      -A * e * u * Math.log(ratio),
+      1,
+    ];
+  },
+  clampParams: (p, bounds) => {
+    const out = p.slice();
+    const minTau = Math.max(1e-7, 1e-4 * bounds.xSpan);
+    const maxTau = Math.max(1e-2, 50 * Math.max(bounds.xMax, bounds.xSpan));
+    out[1] = Math.max(minTau, Math.min(maxTau, Math.abs(out[1]!)));
+    out[2] = Math.max(0.1, Math.min(5.0, out[2]!));
+    return out;
+  },
+  initialGuesses: (data) => {
+    const sorted = data.filter((d) => d.x >= 0).sort((a, b) => a.x - b.x);
+    if (sorted.length < 2) return [[1, 1, 0.7, 0]];
+    const xMax = Math.max(sorted[sorted.length - 1]!.x, 1e-6);
+    const xSpan = Math.max(xMax - sorted[0]!.x, 1e-6);
+    const tauFracs = [0.08, 0.2, 0.45, 0.9, 2.0];
+    const betas = [0.45, 0.7, 1.0, 1.5];
+    const scored: Array<{ params: number[]; sse: number }> = [];
+    for (const tf of tauFracs) {
+      const tau = Math.max(1e-6, tf * xSpan);
+      for (const beta of betas) {
+        const g = sorted.map((d) => safeExp(-Math.pow(d.x / tau, beta)));
+        const vp = solveLinearBasisProjection(sorted, g);
+        if (vp && Number.isFinite(vp.A) && Number.isFinite(vp.c)) {
+          scored.push({ params: [vp.A, tau, beta, vp.c], sse: vp.sse });
+        }
+      }
+    }
+    scored.sort((a, b) => a.sse - b.sse);
+    return scored.slice(0, 4).map((s) => s.params);
+  },
+  formatEquation: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}*exp(-(x/${fmtCoeff(p[1]!)})^${fmtCoeff(p[2]!)})${fmtSigned(p[3]!)}`,
+  formatLatex: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}\\,\\exp\\!\\left(-\\left(\\frac{x}{${fmtCoeff(p[1]!)}}\\right)^{${fmtCoeff(p[2]!)}}\\right)${fmtSigned(p[3]!)}`,
+};
+
+/**
+ * Bi-exponential (two-component relaxation/growth):
+ * y = A1 * exp(k1 * x) + A2 * exp(k2 * x) + y0
+ */
+const DOUBLE_EXP_SPEC: NonlinearModelSpec = {
+  paramNames: ['A1', 'k1', 'A2', 'k2', 'y0'],
+  evalFn: (x, p) => p[0]! * safeExp(p[1]! * x) + p[2]! * safeExp(p[3]! * x) + p[4]!,
+  jacobianRow: (x, p) => {
+    const e1 = safeExp(p[1]! * x);
+    const e2 = safeExp(p[3]! * x);
+    return [e1, p[0]! * x * e1, e2, p[2]! * x * e2, 1];
+  },
+  initialGuesses: (data) => {
+    const sorted = data.slice().sort((a, b) => a.x - b.x);
+    const xMin = sorted[0]!.x;
+    const xMax = sorted[sorted.length - 1]!.x;
+    const span = Math.max(xMax - xMin, 1e-6);
+    const yFirst = sorted[0]!.y;
+    const yLast = sorted[sorted.length - 1]!.y;
+    const amp = yFirst - yLast || 1;
+    const dir = amp >= 0 ? -1 : 1;
+    return [
+      [0.6 * amp, (dir * 5) / span, 0.4 * amp, (dir * 0.8) / span, yLast],
+      [0.5 * amp, (dir * 12) / span, 0.5 * amp, (dir * 1.5) / span, yLast],
+      [0.7 * amp, (-dir * 1.2) / span, 0.3 * amp, (dir * 3) / span, yLast],
+    ];
+  },
+  formatEquation: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}*exp(${fmtCoeff(p[1]!)}*x)${fmtSigned(p[2]!)}*exp(${fmtCoeff(p[3]!)}*x)${fmtSigned(p[4]!)}`,
+  formatLatex: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}\\,e^{${fmtCoeff(p[1]!)}\\,x}${fmtSigned(p[2]!)}\\,e^{${fmtCoeff(p[3]!)}\\,x}${fmtSigned(p[4]!)}`,
+};
+
+/**
+ * Damped cosine oscillation:
+ * y = A * exp(-gamma * x) * cos(omega * x + phi) + y0
+ */
+const DAMPED_SINE_SPEC: NonlinearModelSpec = {
+  paramNames: ['A', 'gamma', 'omega', 'phi', 'y0'],
+  evalFn: (x, p) => p[0]! * safeExp(-p[1]! * x) * Math.cos(p[2]! * x + p[3]!) + p[4]!,
+  jacobianRow: (x, p) => {
+    const A = p[0]!;
+    const gamma = p[1]!;
+    const omega = p[2]!;
+    const phi = p[3]!;
+    const e = safeExp(-gamma * x);
+    const arg = omega * x + phi;
+    const c = Math.cos(arg);
+    const s = Math.sin(arg);
+    return [
+      e * c,
+      -A * x * e * c,
+      -A * x * e * s,
+      -A * e * s,
+      1,
+    ];
+  },
+  clampParams: (p, bounds) => {
+    const out = p.slice();
+    out[1] = Math.max(-5 / bounds.xSpan, Math.min(20 / bounds.xSpan, out[1]!));
+    out[2] = Math.max(1e-5 / bounds.xSpan, Math.abs(out[2]!));
+    return out;
+  },
+  initialGuesses: (data) => {
+    const sorted = data.slice().sort((a, b) => a.x - b.x);
+    const n = sorted.length;
+    const xMin = sorted[0]!.x;
+    const xMax = sorted[n - 1]!.x;
+    const span = Math.max(xMax - xMin, 1e-6);
+    const yMean = sorted.reduce((acc, d) => acc + d.y, 0) / n;
+    let yAmp = 0;
+    for (const d of sorted) {
+      yAmp = Math.max(yAmp, Math.abs(d.y - yMean));
+    }
+    if (yAmp < 1e-9) yAmp = 1;
+
+    // Coarse DFT scan over frequency candidates (1 to 14 half-cycles across span)
+    const freqs: Array<{ omega: number; power: number; phase: number }> = [];
+    const maxCycles = Math.min(12, Math.max(3, Math.floor(n / 3)));
+    for (let k = 1; k <= maxCycles * 4; k++) {
+      const cycles = k * 0.25;
+      const omega = (2 * Math.PI * cycles) / span;
+      let re = 0;
+      let im = 0;
+      for (const d of sorted) {
+        const y0 = d.y - yMean;
+        const th = omega * d.x;
+        re += y0 * Math.cos(th);
+        im -= y0 * Math.sin(th);
+      }
+      freqs.push({ omega, power: re * re + im * im, phase: Math.atan2(im, re) });
+    }
+    freqs.sort((a, b) => b.power - a.power);
+
+    const guesses: number[][] = [];
+    for (const cand of freqs.slice(0, 3)) {
+      guesses.push([yAmp, 0.5 / span, cand.omega, cand.phase, yMean]);
+      guesses.push([yAmp, 2.0 / span, cand.omega, cand.phase, yMean]);
+    }
+    if (guesses.length === 0) {
+      guesses.push([yAmp, 0.5 / span, (2 * Math.PI) / span, 0, yMean]);
+    }
+    return guesses;
+  },
+  formatEquation: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}*exp(${fmtCoeff(-p[1]!)}*x)*cos(${fmtCoeff(p[2]!)}*x${fmtSigned(p[3]!)})${fmtSigned(p[4]!)}`,
+  formatLatex: (p) =>
+    `y = ${fmtSigned(p[0]!, true)}\\,e^{${fmtCoeff(-p[1]!)}\\,x}\\cos\\!\\left(${fmtCoeff(p[2]!)}\\,x${fmtSigned(p[3]!)}\\right)${fmtSigned(p[4]!)}`,
+};
+
+function buildCustomFormulaSpec(formula: string): NonlinearModelSpec {
+  const compiled = compileCustomFormula(formula);
+  const m = compiled.paramNames.length;
+  return {
+    paramNames: compiled.paramNames,
+    evalFn: (x, p) => compiled.evaluate(x, p),
+    jacobianRow: (x, p) => {
+      const row = new Array<number>(m);
+      const base = compiled.evaluate(x, p);
+      for (let i = 0; i < m; i++) {
+        const pi = p[i]!;
+        const eps = Math.max(1e-7, 1e-6 * Math.abs(pi));
+        const pPlus = p.slice();
+        const pMinus = p.slice();
+        pPlus[i] = pi + eps;
+        pMinus[i] = pi - eps;
+        const fPlus = compiled.evaluate(x, pPlus);
+        const fMinus = compiled.evaluate(x, pMinus);
+        if (Number.isFinite(fPlus) && Number.isFinite(fMinus)) {
+          row[i] = (fPlus - fMinus) / (2 * eps);
+        } else if (Number.isFinite(fPlus) && Number.isFinite(base)) {
+          row[i] = (fPlus - base) / eps;
+        } else {
+          row[i] = 0;
+        }
+      }
+      return row;
+    },
+    initialGuesses: (data) => {
+      const sorted = data.slice().sort((a, b) => a.x - b.x);
+      const n = sorted.length;
+      const xMin = sorted[0]!.x;
+      const xMax = sorted[n - 1]!.x;
+      const xMid = 0.5 * (xMin + xMax);
+      const xSpan = Math.max(xMax - xMin, 1e-4);
+      let yMin = Number.POSITIVE_INFINITY;
+      let yMax = Number.NEGATIVE_INFINITY;
+      for (const d of sorted) {
+        if (d.y < yMin) yMin = d.y;
+        if (d.y > yMax) yMax = d.y;
+      }
+      const ySpan = Math.max(yMax - yMin, 1e-4);
+      const scaleGuess = compiled.paramNames.map((_, idx) => {
+        if (idx === 0) return ySpan;
+        if (idx === 1) return Math.abs(xMid) > 1e-4 ? xMid : xSpan * 0.5;
+        if (idx === 2) return yMin;
+        return 1;
+      });
+      const decayGuess = compiled.paramNames.map((_, idx) => {
+        if (idx === 0) return ySpan;
+        if (idx === 1) return 1 / xSpan;
+        if (idx === 2) return yMin;
+        return 0.5;
+      });
+      return [
+        new Array<number>(m).fill(1),
+        scaleGuess,
+        decayGuess,
+        new Array<number>(m).fill(0.25),
+        compiled.paramNames.map((_, idx) => (idx % 2 === 0 ? 1 : -1)),
+      ];
+    },
+    formatEquation: (p) => {
+      const assigns = compiled.paramNames
+        .map((name, idx) => `${name}=${fmtCoeff(p[idx]!)}`)
+        .join(', ');
+      return `y = ${compiled.source}  [${assigns}]`;
+    },
+    formatLatex: (p) => {
+      const assigns = compiled.paramNames
+        .map((name, idx) => `${name}=${fmtCoeff(p[idx]!)}`)
+        .join(',\\; ');
+      return `y = ${compiled.source},\\quad ${assigns}`;
+    },
+  };
+}
+
+function getNonlinearSpec(
+  model: Exclude<FitModelType, 'linear' | 'polynomial' | 'custom'>,
+): NonlinearModelSpec {
   switch (model) {
     case 'exponential':
       return EXPONENTIAL_SPEC;
@@ -998,38 +1418,83 @@ function getNonlinearSpec(model: Exclude<FitModelType, 'linear' | 'polynomial'>)
       return GAUSSIAN_SPEC;
     case 'lorentzian':
       return LORENTZIAN_SPEC;
+    case 'pseudo-voigt':
+      return PSEUDO_VOIGT_SPEC;
+    case 'stretched-exp':
+      return STRETCHED_EXP_SPEC;
+    case 'double-exp':
+      return DOUBLE_EXP_SPEC;
+    case 'damped-sine':
+      return DAMPED_SINE_SPEC;
     case 'logistic':
       return LOGISTIC_SPEC;
   }
 }
 
 /**
- * Fit one of 7 scientific models using QR linear least squares (linear/polynomial)
+ * Fit scientific curve models using QR linear least squares (linear/polynomial)
  * or multi-start Levenberg-Marquardt nonlinear least squares (exponential, power,
- * gaussian, lorentzian, logistic).
+ * gaussian, lorentzian, pseudo-voigt, stretched-exp, double-exp, damped-sine,
+ * logistic, and custom formula expressions), with optional inverse-variance weighting
+ * and pointwise 95% confidence bands.
  */
 export function fitCurve(
   points: DigitizedPoint[],
   model: FitModelType,
-  options?: { degree?: number; sampleCount?: number },
+  options?: {
+    degree?: number;
+    sampleCount?: number;
+    weighted?: boolean;
+    customFormula?: string;
+  },
 ): CurveFitResult {
   const nExcluded = points.filter((p) => p.excluded).length;
+  const wantWeighted = Boolean(options?.weighted);
   const rawIncluded: FitDatum[] = [];
+  let hasAnyWeight = false;
+
   for (const pt of points) {
     if (!pt.excluded && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
       if (model === 'power' && pt.x <= 0) continue;
-      rawIncluded.push({ id: pt.id, x: pt.x, y: pt.y });
+      if (model === 'stretched-exp' && pt.x < 0) continue;
+      let w = 1;
+      if (wantWeighted) {
+        const ep = pt.yErrPlus && pt.yErrPlus > 0 ? pt.yErrPlus : undefined;
+        const em = pt.yErrMinus && pt.yErrMinus > 0 ? pt.yErrMinus : undefined;
+        const sigma =
+          ep !== undefined && em !== undefined
+            ? 0.5 * (ep + em)
+            : (ep ?? em);
+        if (sigma && Number.isFinite(sigma) && sigma > 1e-12) {
+          w = 1 / (sigma * sigma);
+          hasAnyWeight = true;
+        }
+      }
+      rawIncluded.push({ id: pt.id, x: pt.x, y: pt.y, w });
+    }
+  }
+
+  // Normalize weights to mean 1 so numerical damping scales match unweighted OLS cleanly
+  if (hasAnyWeight && rawIncluded.length > 0) {
+    let wSum = 0;
+    for (const d of rawIncluded) wSum += d.w;
+    const wMean = wSum / rawIncluded.length;
+    if (wMean > 0) {
+      for (const d of rawIncluded) d.w /= wMean;
     }
   }
 
   const n = rawIncluded.length;
   const sampleCount = Math.max(2, options?.sampleCount ?? 200);
   const degree = model === 'polynomial' ? Math.max(1, Math.min(6, options?.degree ?? 2)) : undefined;
+  const customFormula = model === 'custom' ? (options?.customFormula?.trim() || 'a * exp(-b * x) + c') : undefined;
 
   if (n < 2) {
     return {
       model,
       degree,
+      customFormula,
+      weighted: hasAnyWeight,
       equationText: 'Insufficient points for fit',
       parameters: [],
       rSquared: Number.NaN,
@@ -1048,8 +1513,11 @@ export function fitCurve(
   let paramNames: string[];
   let paramValues: number[];
   let stdErrors: number[];
+  let covMatrix: number[][] | null = null;
   let evalFn: (x: number) => number;
+  let jacobianAt: ((x: number) => number[]) | null = null;
   let equationText: string;
+  let latexEquation: string;
   let converged = true;
   let iterations = 1;
 
@@ -1058,18 +1526,50 @@ export function fitCurve(
     paramNames = ['a', 'b'];
     paramValues = res.params;
     stdErrors = res.stdErrors;
+    covMatrix = res.covMatrix;
     evalFn = res.evalFn;
+    jacobianAt = res.jacobianAt;
     equationText = res.equationText;
+    latexEquation = res.latexEquation;
   } else if (model === 'polynomial') {
     const deg = degree ?? 2;
     const res = fitPolynomialExact(rawIncluded, deg);
     paramNames = res.params.map((_, idx) => `c${idx}`);
     paramValues = res.params;
     stdErrors = res.stdErrors;
+    covMatrix = res.covMatrix;
     evalFn = res.evalFn;
+    jacobianAt = res.jacobianAt;
     equationText = res.equationText;
+    latexEquation = res.latexEquation;
   } else {
-    const spec = getNonlinearSpec(model);
+    let spec: NonlinearModelSpec;
+    if (model === 'custom') {
+      try {
+        spec = buildCustomFormulaSpec(customFormula!);
+      } catch (err) {
+        return {
+          model,
+          customFormula,
+          weighted: hasAnyWeight,
+          equationText: err instanceof Error ? err.message : 'Invalid custom formula',
+          parameters: [],
+          rSquared: Number.NaN,
+          adjRSquared: Number.NaN,
+          rmse: Number.NaN,
+          aic: Number.NaN,
+          nIncluded: n,
+          nExcluded,
+          converged: false,
+          iterations: 0,
+          curvePoints: [],
+          residuals: [],
+        };
+      }
+    } else {
+      spec = getNonlinearSpec(model);
+    }
+
     paramNames = spec.paramNames;
     let dMin = Number.POSITIVE_INFINITY;
     let dMax = Number.NEGATIVE_INFINITY;
@@ -1091,40 +1591,46 @@ export function fitCurve(
       if (!best || !Number.isFinite(best.sse) || run.sse < best.sse) {
         best = run;
       }
-      // Early exit if essentially exact
       if (best.converged && best.sse < 1e-18) break;
     }
 
     const winner = best!;
     paramValues = winner.params;
     stdErrors = winner.stdErrors;
+    covMatrix = winner.covMatrix;
     converged = winner.converged;
     iterations = winner.iterations;
     evalFn = (x: number) => spec.evalFn(x, paramValues);
+    jacobianAt = (x: number) => spec.jacobianRow(x, paramValues);
     equationText = spec.formatEquation(paramValues);
+    latexEquation = spec.formatLatex ? spec.formatLatex(paramValues) : equationText;
   }
 
   // Goodness-of-fit metrics & residuals
+  let wSum = 0;
   let yMean = 0;
   let xMin = Number.POSITIVE_INFINITY;
   let xMax = Number.NEGATIVE_INFINITY;
   for (const d of rawIncluded) {
-    yMean += d.y;
+    wSum += d.w;
+    yMean += d.w * d.y;
     if (d.x < xMin) xMin = d.x;
     if (d.x > xMax) xMax = d.x;
   }
-  yMean /= n;
+  yMean /= Math.max(wSum, 1e-30);
 
   let sse = 0;
+  let sseUnweighted = 0;
   let sst = 0;
   const residuals: CurveFitResult['residuals'] = new Array(n);
   for (let i = 0; i < n; i++) {
     const d = rawIncluded[i]!;
     const yFit = evalFn(d.x);
     const residual = d.y - yFit;
-    sse += residual * residual;
+    sse += d.w * residual * residual;
+    sseUnweighted += residual * residual;
     const dy = d.y - yMean;
-    sst += dy * dy;
+    sst += d.w * dy * dy;
     residuals[i] = {
       pointId: d.id,
       x: d.x,
@@ -1138,27 +1644,36 @@ export function fitCurve(
   const rSquared = sst > 1e-30 ? 1 - sse / sst : sse <= 1e-30 ? 1 : 0;
   const dof = n - p;
   const adjRSquared = dof > 0 && sst > 1e-30 ? 1 - ((1 - rSquared) * (n - 1)) / dof : rSquared;
-  const rmse = Math.sqrt(sse / n);
+  const rmse = Math.sqrt(sseUnweighted / n);
   const mseFloor = Math.max(1e-24 * (sst / n), 1e-28 * (sst / n + yMean * yMean), 1e-300);
   const aic = n * Math.log(Math.max(sse / n, mseFloor)) + 2 * (p + 1);
+  const tCrit = approxT975(dof);
 
   const curvePoints: Array<{ x: number; y: number }> = [];
+  const curveBand: Array<{ x: number; yLow: number; yHigh: number }> = [];
+  const computePointSample = (x: number) => {
+    const y = evalFn(x);
+    if (!Number.isFinite(y)) return;
+    curvePoints.push({ x, y });
+    if (covMatrix && jacobianAt && dof > 0) {
+      const half = evalBandHalfWidth(jacobianAt(x), covMatrix, tCrit);
+      if (Number.isFinite(half) && half < Math.max(1e6, 100 * Math.max(1, rmse * 10))) {
+        curveBand.push({ x, yLow: y - half, yHigh: y + half });
+      }
+    }
+  };
+
   if (model === 'power' && xMin > 0 && xMax / xMin > 20) {
-    // Log-spaced curve samples for wide-decade power laws
     const logMin = Math.log(xMin);
     const logMax = Math.log(xMax);
     for (let i = 0; i < sampleCount; i++) {
       const t = i / (sampleCount - 1);
-      const x = Math.exp(logMin + t * (logMax - logMin));
-      const y = evalFn(x);
-      if (Number.isFinite(y)) curvePoints.push({ x, y });
+      computePointSample(Math.exp(logMin + t * (logMax - logMin)));
     }
   } else {
     for (let i = 0; i < sampleCount; i++) {
       const t = i / (sampleCount - 1);
-      const x = xMin + t * (xMax - xMin);
-      const y = evalFn(x);
-      if (Number.isFinite(y)) curvePoints.push({ x, y });
+      computePointSample(xMin + t * (xMax - xMin));
     }
   }
 
@@ -1171,7 +1686,10 @@ export function fitCurve(
   return {
     model,
     degree,
+    customFormula,
+    weighted: hasAnyWeight,
     equationText,
+    latexEquation,
     parameters,
     rSquared,
     adjRSquared,
@@ -1182,6 +1700,7 @@ export function fitCurve(
     converged,
     iterations,
     curvePoints,
+    curveBand: curveBand.length === curvePoints.length ? curveBand : undefined,
     residuals,
   };
 }
@@ -1193,6 +1712,8 @@ const AUTO_FIT_MODEL_ORDER: readonly FitModelType[] = [
   'power',
   'gaussian',
   'lorentzian',
+  'pseudo-voigt',
+  'stretched-exp',
   'logistic',
 ];
 
@@ -1208,8 +1729,15 @@ function getModelParamCount(model: FitModelType): number {
       return 3;
     case 'gaussian':
     case 'lorentzian':
+    case 'stretched-exp':
     case 'logistic':
       return 4;
+    case 'pseudo-voigt':
+    case 'double-exp':
+    case 'damped-sine':
+      return 5;
+    case 'custom':
+      return 3;
   }
 }
 
@@ -1239,12 +1767,14 @@ export function findBestCurveFit(points: DigitizedPoint[]): {
   }
 
   const allPositive = included.every((pt) => pt.x > 0 && pt.y > 0);
+  const allNonNegX = included.every((pt) => pt.x >= 0);
   const n = included.length;
   const evaluated: CurveFitResult[] = [linearFit];
 
   for (const model of AUTO_FIT_MODEL_ORDER) {
     if (model === 'linear') continue;
     if (model === 'power' && !allPositive) continue;
+    if (model === 'stretched-exp' && !allNonNegX) continue;
     // Require strictly positive degrees of freedom (n > p) so models cannot 0-DOF interpolate noise
     if (n <= getModelParamCount(model)) continue;
 

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import {
   computeDatasetStats,
+  detectOutliersMad,
   differentiateDataset,
   fitCurve,
   integrateDataset,
@@ -10,6 +11,7 @@ import {
   dataToPixel,
   getAxisBounds,
   pixelToData,
+  projectDataPoint,
   recalibrateDataset,
   solveAxisSystem,
 } from '../core/calibration/index.ts';
@@ -49,6 +51,7 @@ import type {
   MeasurementKind,
   PixelPoint,
   PlotType,
+  PointOrigin,
   ProjectDocument,
   RectPx,
   RgbColor,
@@ -84,6 +87,7 @@ import {
 const HISTORY_LIMIT = 60;
 const THEME_STORAGE_KEY = 'plotdigitizer-theme';
 const AUTOSAVE_STORAGE_KEY = 'pd_autosave_v1';
+const AUTOSAVE_IMAGE_STORAGE_KEY = 'pd_autosave_img_v1';
 const AUTOSAVE_MAX_IMAGE_CHARS = 2_500_000;
 
 export interface DetectedPlotBoxOffer {
@@ -105,6 +109,7 @@ interface SavedSessionPayload {
   savedAtIso: string;
   title: string;
   project: ProjectDocument;
+  imageStoredSeparately?: boolean;
   omittedLargeImage?: boolean;
 }
 
@@ -217,6 +222,9 @@ export interface StudioState {
   drawerHeightPx: number;
   fitModel: FitModelType;
   fitPolyDegree: number;
+  fitWeighted: boolean;
+  fitCustomFormula: string;
+  showFitBand: boolean;
   showResiduals: boolean;
   activeCurveFit: CurveFitResult | null;
   datasetFits: Record<string, CurveFitResult>;
@@ -347,11 +355,30 @@ export interface StudioState {
     result: AutoCalibrateResult,
     options?: { openPopoverIfIncomplete?: boolean },
   ) => boolean;
+  setupAllDetectedPanels: (results: AutoCalibrateResult[]) => number;
 
   // Dataset & point actions
   selectDataset: (datasetId: string) => void;
   addDataset: (name?: string) => void;
   addNextSeriesAndExtract: () => void;
+  createDerivedSeries: (
+    name: string,
+    rows: Array<{
+      x: number;
+      y: number;
+      yErrPlus?: number;
+      yErrMinus?: number;
+      xErrPlus?: number;
+      xErrMinus?: number;
+    }>,
+    options?: {
+      origin?: PointOrigin;
+      replaceActive?: boolean;
+      historyLabel?: string;
+      axisSystemId?: string;
+    },
+  ) => number;
+  autoFlagOutliers: (threshold?: number) => number;
   updateDataset: (
     datasetId: string,
     patch: Partial<Omit<Dataset, 'id' | 'points'>>,
@@ -391,6 +418,11 @@ export interface StudioState {
   applyMaskBrushStroke: (
     from: PixelPoint,
     to: PixelPoint,
+    erase?: boolean,
+    recordHistory?: boolean,
+  ) => void;
+  applyMaskBrushSegments: (
+    segments: Array<{ from: PixelPoint; to: PixelPoint }>,
     erase?: boolean,
     recordHistory?: boolean,
   ) => void;
@@ -450,6 +482,9 @@ export interface StudioState {
   setDrawerHeightPx: (height: number) => void;
   setFitModel: (model: FitModelType) => void;
   setFitPolyDegree: (degree: number) => void;
+  setFitWeighted: (weighted: boolean) => void;
+  setFitCustomFormula: (formula: string) => void;
+  setShowFitBand: (show: boolean) => void;
   setShowResiduals: (show: boolean) => void;
   recomputeActiveAnalysis: () => void;
 
@@ -473,6 +508,9 @@ function getInitialTheme(): ThemeMode {
   return 'light';
 }
 
+let lastPersistedImageDataUrl: string | null = null;
+let lastPersistedImageOk = false;
+
 function readSavedSessionPayload(): SavedSessionPayload | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -489,19 +527,45 @@ function readSavedSessionPayload(): SavedSessionPayload | null {
     ) {
       return null;
     }
-    const hasImage = typeof parsed.project.imageDataUrl === 'string' && parsed.project.imageDataUrl.length > 0;
+
+    // Backwards-compatible image rehydration:
+    // 1. Legacy `pd_autosave_v1` payloads embed `project.imageDataUrl` directly.
+    // 2. New split payloads store large `imageDataUrl` separately in `pd_autosave_img_v1`.
+    let project = parsed.project;
+    let omittedLargeImage = Boolean(parsed.omittedLargeImage);
+    const hasEmbeddedImage =
+      typeof project.imageDataUrl === 'string' && project.imageDataUrl.length > 0;
+    if (!hasEmbeddedImage && !omittedLargeImage) {
+      try {
+        const separateImg = window.localStorage.getItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+        if (typeof separateImg === 'string' && separateImg.length > 0) {
+          project = { ...project, imageDataUrl: separateImg };
+        } else if (parsed.imageStoredSeparately) {
+          omittedLargeImage = true;
+        }
+      } catch {
+        omittedLargeImage = true;
+      }
+    }
+
+    const hasImage =
+      typeof project.imageDataUrl === 'string' && project.imageDataUrl.length > 0;
     const hasWork =
-      parsed.project.axisSystems.some((a) => a.pins.length > 0) ||
-      parsed.project.datasets.some((d) => d.points.length > 0);
+      project.axisSystems.some((a) => a.pins.length > 0) ||
+      project.datasets.some((d) => d.points.length > 0);
     if (!hasImage && !hasWork) return null;
     return {
-      savedAtIso: typeof parsed.savedAtIso === 'string' ? parsed.savedAtIso : new Date().toISOString(),
+      savedAtIso:
+        typeof parsed.savedAtIso === 'string'
+          ? parsed.savedAtIso
+          : new Date().toISOString(),
       title:
         typeof parsed.title === 'string' && parsed.title.trim().length > 0
           ? parsed.title
-          : parsed.project.title || 'Untitled digitization',
-      project: parsed.project,
-      omittedLargeImage: Boolean(parsed.omittedLargeImage),
+          : project.title || 'Untitled digitization',
+      project,
+      imageStoredSeparately: parsed.imageStoredSeparately,
+      omittedLargeImage: omittedLargeImage || !hasImage,
     };
   } catch {
     return null;
@@ -511,15 +575,58 @@ function readSavedSessionPayload(): SavedSessionPayload | null {
 function writeAutosaveProject(project: ProjectDocument): boolean {
   if (typeof window === 'undefined' || !project.imageDataUrl) return false;
   const title = project.title || 'Untitled digitization';
-  const imageTooLarge = project.imageDataUrl.length > AUTOSAVE_MAX_IMAGE_CHARS;
 
-  const tryPersist = (includeImage: boolean): boolean => {
+  // Persist the multi-MB `imageDataUrl` ONLY when the image itself changes,
+  // keeping routine edit autosaves to ~5 KB (<0.2 ms JSON.stringify).
+  if (project.imageDataUrl !== lastPersistedImageDataUrl) {
+    const imageTooLarge = project.imageDataUrl.length > AUTOSAVE_MAX_IMAGE_CHARS;
+    if (imageTooLarge) {
+      try {
+        window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+      } catch {
+        // Ignore storage error
+      }
+      lastPersistedImageDataUrl = project.imageDataUrl;
+      lastPersistedImageOk = false;
+    } else {
+      try {
+        window.localStorage.setItem(AUTOSAVE_IMAGE_STORAGE_KEY, project.imageDataUrl);
+        lastPersistedImageDataUrl = project.imageDataUrl;
+        lastPersistedImageOk = true;
+      } catch {
+        // A legacy save may fit by itself but leave no space for a second image.
+        // Replace it atomically in its original format and retry splitting next edit.
+        if (readSavedSessionPayload()?.project.imageDataUrl === project.imageDataUrl) {
+          try {
+            const payload: SavedSessionPayload = {
+              savedAtIso: new Date().toISOString(), title, project,
+            };
+            window.localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(payload));
+            return true;
+          } catch {
+            return false; // Keep the last recoverable save.
+          }
+        }
+        try {
+          window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+        } catch {
+          // Ignore storage error
+        }
+        lastPersistedImageDataUrl = project.imageDataUrl;
+        lastPersistedImageOk = false;
+      }
+    }
+  }
+
+  const { imageDataUrl: _omittedImage, ...projectWithoutImage } = project;
+  const persistMeta = (imageAvailable: boolean): boolean => {
     try {
       const payload: SavedSessionPayload = {
         savedAtIso: new Date().toISOString(),
         title,
-        project: includeImage ? project : { ...project, imageDataUrl: undefined },
-        omittedLargeImage: includeImage ? undefined : true,
+        project: projectWithoutImage,
+        imageStoredSeparately: imageAvailable ? true : undefined,
+        omittedLargeImage: imageAvailable ? undefined : true,
       };
       window.localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(payload));
       return true;
@@ -528,13 +635,26 @@ function writeAutosaveProject(project: ProjectDocument): boolean {
     }
   };
 
-  if (!imageTooLarge && tryPersist(true)) {
+  if (persistMeta(lastPersistedImageOk)) {
     return true;
   }
-  return tryPersist(false);
+  // If localStorage is near quota because of the stored image, evict image so calibration/points still save
+  if (lastPersistedImageOk) {
+    try {
+      window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    lastPersistedImageOk = false;
+    return persistMeta(false);
+  }
+  return false;
 }
 
-const INITIAL_SAVED_SESSION = readSavedSessionPayload();
+const INITIAL_SAVED_SUMMARY = (() => {
+  const saved = readSavedSessionPayload();
+  return saved ? { title: saved.title } : null;
+})();
 
 function stripExtension(name: string): string {
   return name.replace(/\.[^/.]+$/, '') || 'Untitled digitization';
@@ -601,7 +721,7 @@ function solveAllAndRecalibrate(
     const recalibrated = recalibrateDataset(ds, ax, solvedAxes);
     // Also update calibrated error bars when raw pixel endpoints exist
     const pointsWithErrors = recalibrated.points.map((pt) =>
-      recomputePointErrorBars(pt, ax, solvedAxes),
+      pt.origin === 'imported' ? pt : recomputePointErrorBars(pt, ax, solvedAxes),
     );
     return { ...recalibrated, points: pointsWithErrors };
   });
@@ -679,6 +799,8 @@ function computeAnalysisBundle(
   dataset: Dataset | undefined,
   fitModel: FitModelType,
   fitPolyDegree: number,
+  fitWeighted = false,
+  fitCustomFormula = 'a * exp(-b * x) + c',
 ): {
   stats: DatasetStats | null;
   fit: CurveFitResult | null;
@@ -696,18 +818,22 @@ function computeAnalysisBundle(
   let derivative: DerivativePoint[] | null = null;
 
   const minPtsForModel =
-    fitModel === 'linear'
+    fitModel === 'linear' || fitModel === 'custom'
       ? 2
       : fitModel === 'polynomial'
         ? Math.max(2, fitPolyDegree + 1)
         : fitModel === 'exponential' || fitModel === 'power'
           ? 3
-          : 4;
+          : fitModel === 'pseudo-voigt' || fitModel === 'double-exp' || fitModel === 'damped-sine'
+            ? 5
+            : 4;
 
   if (included.length >= minPtsForModel) {
     try {
       fit = fitCurve(dataset.points, fitModel, {
         degree: fitPolyDegree,
+        weighted: fitWeighted,
+        customFormula: fitCustomFormula,
         sampleCount: 160,
       });
     } catch {
@@ -1072,6 +1198,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   drawerHeightPx: 256,
   fitModel: 'linear',
   fitPolyDegree: 2,
+  fitWeighted: false,
+  fitCustomFormula: 'a * exp(-b * x) + c',
+  showFitBand: true,
   showResiduals: false,
   activeCurveFit: null,
   datasetFits: {},
@@ -1098,8 +1227,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     })),
   dismissDetectedPlotBoxOffer: () => set({ detectedPlotBoxOffer: null }),
 
-  hasSavedSession: INITIAL_SAVED_SESSION !== null,
-  savedSessionTitle: INITIAL_SAVED_SESSION?.title ?? null,
+  hasSavedSession: INITIAL_SAVED_SUMMARY !== null,
+  savedSessionTitle: INITIAL_SAVED_SUMMARY?.title ?? null,
   restoreSavedSession: async () => {
     const saved = readSavedSessionPayload();
     if (!saved) {
@@ -1125,10 +1254,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (typeof window !== 'undefined') {
       try {
         window.localStorage.removeItem(AUTOSAVE_STORAGE_KEY);
+        window.localStorage.removeItem(AUTOSAVE_IMAGE_STORAGE_KEY);
       } catch {
         // Ignore storage error
       }
     }
+    lastPersistedImageDataUrl = null;
+    lastPersistedImageOk = false;
     set({ hasSavedSession: false, savedSessionTitle: null });
   },
 
@@ -1562,12 +1694,38 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ wandToleranceDeltaE: Math.max(1, Math.min(60, wandToleranceDeltaE)) }),
 
   setCursorTelemetry: (cursorPx, cursorRgb, cursorSnapPx = null) =>
-    set((s) => ({
-      cursorPx,
-      cursorRgb,
-      cursorSnapPx,
-      lastSnapKind: cursorPx === null || cursorSnapPx === null ? 'none' : s.lastSnapKind,
-    })),
+    set((s) => {
+      const samePx =
+        s.cursorPx === cursorPx ||
+        (s.cursorPx !== null &&
+          cursorPx !== null &&
+          s.cursorPx.px === cursorPx.px &&
+          s.cursorPx.py === cursorPx.py);
+      const sameRgb =
+        s.cursorRgb === cursorRgb ||
+        (s.cursorRgb !== null &&
+          cursorRgb !== null &&
+          s.cursorRgb.r === cursorRgb.r &&
+          s.cursorRgb.g === cursorRgb.g &&
+          s.cursorRgb.b === cursorRgb.b);
+      const sameSnap =
+        s.cursorSnapPx === cursorSnapPx ||
+        (s.cursorSnapPx !== null &&
+          cursorSnapPx !== null &&
+          s.cursorSnapPx.px === cursorSnapPx.px &&
+          s.cursorSnapPx.py === cursorSnapPx.py);
+      const nextSnapKind =
+        cursorPx === null || cursorSnapPx === null ? 'none' : s.lastSnapKind;
+      if (samePx && sameRgb && sameSnap && s.lastSnapKind === nextSnapKind) {
+        return s;
+      }
+      return {
+        cursorPx,
+        cursorRgb,
+        cursorSnapPx,
+        lastSnapKind: nextSnapKind,
+      };
+    }),
   setSelectedPinId: (selectedPinId) =>
     set((s) => ({
       selectedPinId,
@@ -2388,6 +2546,213 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return false;
   },
 
+  setupAllDetectedPanels: (results) => {
+    const validResults = results.filter((r) => r && (r.plotBox || r.xFit || r.yFit));
+    if (validResults.length === 0) return 0;
+
+    const state = get();
+    get().pushHistorySnapshot(`Setup ${validResults.length} panels`);
+    const imgH = state.processedImageData?.height;
+
+    const builtAxes: AxisSystem[] = validResults.map((res, idx) => {
+      const ax = createDefaultAxisSystem('xy', `Panel ${idx + 1}`, undefined, imgH);
+      const proposed = res.plotBox?.proposedPins;
+      const xFit = res.xFit;
+      const yFit = res.yFit;
+      const pins: CalibrationPin[] = [];
+
+      if (xFit) {
+        pins.push(
+          { id: createId('pin'), role: 'x1', px: xFit.p1.px, py: xFit.p1.py, valX: xFit.v1, rawInputX: formatOcrPinValue(xFit.v1) },
+          { id: createId('pin'), role: 'x2', px: xFit.p2.px, py: xFit.p2.py, valX: xFit.v2, rawInputX: formatOcrPinValue(xFit.v2) },
+        );
+      } else if (proposed) {
+        pins.push(
+          { id: createId('pin'), role: 'x1', px: proposed.x1.px, py: proposed.x1.py },
+          { id: createId('pin'), role: 'x2', px: proposed.x2.px, py: proposed.x2.py },
+        );
+      }
+
+      if (yFit) {
+        pins.push(
+          { id: createId('pin'), role: 'y1', px: yFit.p1.px, py: yFit.p1.py, valY: yFit.v1, rawInputY: formatOcrPinValue(yFit.v1) },
+          { id: createId('pin'), role: 'y2', px: yFit.p2.px, py: yFit.p2.py, valY: yFit.v2, rawInputY: formatOcrPinValue(yFit.v2) },
+        );
+      } else if (proposed) {
+        pins.push(
+          { id: createId('pin'), role: 'y1', px: proposed.y1.px, py: proposed.y1.py },
+          { id: createId('pin'), role: 'y2', px: proposed.y2.px, py: proposed.y2.py },
+        );
+      }
+
+      return {
+        ...ax,
+        xScale: xFit
+          ? {
+              ...ax.xScale,
+              type: xFit.scale,
+              logNegative: xFit.scale === 'log10' ? xFit.v1 < 0 && xFit.v2 < 0 : false,
+            }
+          : ax.xScale,
+        yScale: yFit
+          ? {
+              ...ax.yScale,
+              type: yFit.scale,
+              logNegative: yFit.scale === 'log10' ? yFit.v1 < 0 && yFit.v2 < 0 : false,
+            }
+          : ax.yScale,
+        pins,
+      };
+    });
+
+    const isDefaultEmptySingle =
+      state.project.axisSystems.length === 1 &&
+      state.project.axisSystems[0]!.pins.length === 0;
+
+    const nextAxesRaw = isDefaultEmptySingle
+      ? builtAxes
+      : [...state.project.axisSystems, ...builtAxes];
+
+    const firstPanelId = builtAxes[0]!.id;
+    const nextDatasetsRaw = isDefaultEmptySingle
+      ? state.project.datasets.map((d) => ({ ...d, axisSystemId: firstPanelId }))
+      : state.project.datasets;
+
+    const solved = solveAllAndRecalibrate(
+      nextAxesRaw,
+      nextDatasetsRaw,
+      state.project.measurements,
+    );
+
+    // New panels are appended in detection order. Keep unread pins value-less
+    // so the solver cannot verify a frame until its actual scales are entered.
+    const panels = solved.axisSystems.slice(-builtAxes.length);
+    const incomplete = panels.filter((a) => !a.quality.isValid);
+    const pending = incomplete[0];
+    const missingPin = pending?.pins.find((p) =>
+      p.role === 'x1' || p.role === 'x2' ? p.valX === undefined : p.valY === undefined,
+    );
+    const summary = `Created ${panels.length} panels (${panels.length - incomplete.length}/${panels.length} verified).`;
+
+    set((s) => ({
+      project: {
+        ...s.project,
+        updatedAtIso: new Date().toISOString(),
+        axisSystems: solved.axisSystems,
+        activeAxisSystemId: pending?.id ?? firstPanelId,
+        datasets: solved.datasets,
+        measurements: solved.measurements,
+      },
+      detectedPlotBoxOffer: null,
+      selectedPinId: missingPin?.id ?? null,
+      selectedPointId: null,
+      activeTool: pending ? 'calibrate' : 'pan',
+      activeInspectorTab: pending ? 'calibrate' : 'extract',
+      ...(pending ? { inspectorOpen: true, dataSheetOpen: false } : {}),
+      toast: {
+        text: pending
+          ? `${summary} Confirm axis values for ${incomplete.map((a) => a.name).join(', ')} in Calibrate.`
+          : `${summary} Switch panels anytime in Calibrate.`,
+        tone: pending ? 'info' : 'verified',
+      },
+    }));
+    get().recomputeActiveAnalysis();
+    return builtAxes.length;
+  },
+
+  createDerivedSeries: (name, rows, options) => {
+    const cleanRows = rows.filter((r) => Number.isFinite(r.x) && Number.isFinite(r.y));
+    if (cleanRows.length === 0) return 0;
+
+    const state = get();
+    // CSV overlays target the selected panel. Analysis follows the source dataset
+    // even when the user has independently selected another panel.
+    const axisId = options?.axisSystemId ?? (options?.origin === 'imported'
+      ? state.project.activeAxisSystemId
+      : getActiveDataset(state).axisSystemId);
+    const axis =
+      state.project.axisSystems.find((a) => a.id === axisId) ?? getActiveAxis(state);
+    const origin: PointOrigin = options?.origin ?? 'interpolated';
+    const historyLabel = options?.historyLabel ?? `Create ${name}`;
+
+    const points = cleanRows.map((row) =>
+      projectDataPoint(
+        { ...row, id: createId('pt'), px: 0, py: 0, origin, excluded: false },
+        axis,
+        state.project.axisSystems,
+      ),
+    );
+
+    get().pushHistorySnapshot(historyLabel);
+
+    if (options?.replaceActive) {
+      const activeDs = getActiveDataset(state);
+      set((s) => ({
+        project: {
+          ...s.project,
+          updatedAtIso: new Date().toISOString(),
+          datasets: s.project.datasets.map((d) =>
+            d.id === activeDs.id ? { ...d, points } : d,
+          ),
+        },
+        selectedPointId: null,
+        selectedPointIds: [],
+      }));
+    } else {
+      const ds = createDefaultDataset(axis.id, state.project.datasets.length, name);
+      ds.points = points;
+      set((s) => ({
+        project: {
+          ...s.project,
+          updatedAtIso: new Date().toISOString(),
+          datasets: [...s.project.datasets, ds],
+          activeDatasetId: ds.id,
+        },
+        selectedPointId: null,
+        selectedPointIds: [],
+      }));
+    }
+
+    get().recomputeActiveAnalysis();
+    return points.length;
+  },
+
+  autoFlagOutliers: (threshold = 3.5) => {
+    const state = get();
+    const ds = getActiveDataset(state);
+    const outlierIds = detectOutliersMad(ds.points, threshold);
+    if (outlierIds.length === 0) {
+      get().showToast('No stray outliers found in this series.', 'info');
+      return 0;
+    }
+    const idSet = new Set(outlierIds);
+    get().pushHistorySnapshot(`Flag ${outlierIds.length} outliers`);
+    set((s) => ({
+      project: {
+        ...s.project,
+        updatedAtIso: new Date().toISOString(),
+        datasets: s.project.datasets.map((d) =>
+          d.id === ds.id
+            ? {
+                ...d,
+                points: d.points.map((p) =>
+                  idSet.has(p.id)
+                    ? { ...p, excluded: true, excludeReason: 'Auto-flagged outlier (MAD)' }
+                    : p,
+                ),
+              }
+            : d,
+        ),
+      },
+      toast: {
+        text: `Flagged ${outlierIds.length} stray ${outlierIds.length === 1 ? 'outlier' : 'outliers'} (excluded from fit & export). Press Ctrl+Z to undo.`,
+        tone: 'verified',
+      },
+    }));
+    get().recomputeActiveAnalysis();
+    return outlierIds.length;
+  },
+
   selectDataset: (datasetId) => {
     set((s) => {
       if (!s.project.datasets.some((d) => d.id === datasetId)) return s;
@@ -2864,6 +3229,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ? new Uint8Array(state.maskBuffer)
       : createMask(img.width, img.height);
     applyBrushMask(mask, img.width, img.height, from, to, state.brushRadiusPx, erase);
+    set((s) => ({ maskBuffer: mask, maskVersion: s.maskVersion + 1 }));
+  },
+
+  applyMaskBrushSegments: (segments, erase = false, recordHistory = false) => {
+    if (segments.length === 0) return;
+    const state = get();
+    const img = state.processedImageData;
+    if (!img) return;
+    if (recordHistory) get().pushHistorySnapshot(erase ? 'Erase mask' : 'Paint mask');
+    const mask = state.maskBuffer
+      ? new Uint8Array(state.maskBuffer)
+      : createMask(img.width, img.height);
+    const radius = state.brushRadiusPx;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      applyBrushMask(mask, img.width, img.height, seg.from, seg.to, radius, erase);
+    }
     set((s) => ({ maskBuffer: mask, maskVersion: s.maskVersion + 1 }));
   },
 
@@ -3462,12 +3844,32 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().recomputeActiveAnalysis();
   },
 
+  setFitWeighted: (fitWeighted) => {
+    set({ fitWeighted });
+    get().recomputeActiveAnalysis();
+  },
+
+  setFitCustomFormula: (fitCustomFormula) => {
+    set({ fitCustomFormula });
+    if (get().fitModel === 'custom') {
+      get().recomputeActiveAnalysis();
+    }
+  },
+
+  setShowFitBand: (showFitBand) => set({ showFitBand }),
+
   setShowResiduals: (showResiduals) => set({ showResiduals }),
 
   recomputeActiveAnalysis: () => {
     const state = get();
     const ds = getActiveDataset(state);
-    const analysis = computeAnalysisBundle(ds, state.fitModel, state.fitPolyDegree);
+    const analysis = computeAnalysisBundle(
+      ds,
+      state.fitModel,
+      state.fitPolyDegree,
+      state.fitWeighted,
+      state.fitCustomFormula,
+    );
     const nextFits = { ...state.datasetFits };
     if (ds) {
       if (analysis.fit) {

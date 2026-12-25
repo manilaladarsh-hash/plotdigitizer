@@ -3993,6 +3993,107 @@ test.describe('PlotDigitizer Effortless Automatic & Manual Extraction + Scientif
     await runSpatialDesignAudit(page, 'heatmap-dark-lorentzian');
     monitor.assertClean('heatmap-dark-lorentzian');
   });
+
+  test('Power Features Lab: CSV Reference Overlay, Pseudo-Voigt & Custom Fit, Peaks/FWHM, dy/dx, Resample, Series Math, Crop & Deskew', async ({
+    page,
+  }) => {
+    const monitor = attachRuntimeMonitors(page);
+
+    await page.goto('/', { waitUntil: 'networkidle' });
+    await waitForFontsAndRender(page);
+
+    const welcomeSection = page.locator('section[aria-label="Open a scientific figure"]');
+    await welcomeSection.getByRole('button', { name: /Crossing XY Curves/i }).click();
+    await expect(welcomeSection).toBeHidden();
+    await page.waitForTimeout(300);
+
+    // 1. Overlay external CSV reference data directly onto the calibrated figure
+    const inspector = page.locator('aside[aria-label="Precision metrology inspector"]');
+    await inspector.getByRole('radio', { name: 'Series' }).click();
+    await inspector.getByRole('button', { name: 'CSV' }).click();
+
+    const csvDialog = page.locator('[role="dialog"]', { hasText: 'Overlay CSV or pasted data' });
+    await expect(csvDialog).toBeVisible();
+    await csvDialog.getByLabel('Series name').fill('LBCO Voigt Peak');
+    const csvRows = [
+      'x, y, y_err',
+      ...Array.from({ length: 25 }, (_, i) => {
+        const x = (i / 24) * 10;
+        const u = (x - 5.2) / 0.85;
+        const y = 8 + 72 * (0.6 / (1 + u * u) + 0.4 * Math.exp(-Math.LN2 * u * u));
+        return `${x.toFixed(3)}, ${y.toFixed(3)}, 1.2`;
+      }),
+    ].join('\n');
+    await csvDialog.locator('textarea').fill(csvRows);
+    await expect(csvDialog).toContainText('25 rows parsed');
+    await expect(csvDialog).toContainText('±Y error bars');
+    await csvDialog.getByRole('button', { name: /Overlay on figure \(25\)/ }).click();
+    await expect(csvDialog).toBeHidden();
+
+    // 2. Open Data & Fit Lab: verify Pseudo-Voigt fit, 1/sigma^2 weighting, 95% CI, Evaluate X
+    await page.getByRole('button', { name: 'Open Data and Fit sheet' }).click();
+    const dataSheet = page.locator('section[aria-label="Data table and verification chart"]');
+    await expect(dataSheet).toBeVisible();
+
+    await dataSheet.getByLabel('Fit model').selectOption('pseudo-voigt');
+    await expect(dataSheet).toContainText('R² 1.0000');
+    await dataSheet.getByLabel('Evaluate X').fill('5.2');
+    await expect(dataSheet).toContainText('PCHIP:');
+    await expect(dataSheet).toContainText('Fit:');
+
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, '06-power-fit-lab.png'),
+      fullPage: false,
+    });
+
+    // 3. Switch to Custom formula fit (Arrhenius preset)
+    await dataSheet.getByLabel('Fit model').selectOption('custom');
+    await expect(dataSheet.getByLabel('Custom fit formula')).toBeVisible();
+
+    // 4. Switch to Peaks & FWHM mode and confirm peak x0 ~ 5.2 and FWHM ~ 1.7 detected
+    const labModes = dataSheet.getByRole('radiogroup', { name: 'Analysis lab mode' });
+    await labModes.getByRole('radio', { name: 'Peaks' }).click();
+    await expect(dataSheet).toContainText('Detected peaks & FWHM');
+    await expect(dataSheet).toContainText(/5\.19|5\.20/);
+
+    // 5. Switch to Derivative (dy/dx) and Integral modes
+    await labModes.getByRole('radio', { name: 'dy/dx' }).click();
+    await expect(dataSheet.locator('svg[aria-label="First derivative plot"]')).toBeVisible();
+
+    await labModes.getByRole('radio', { name: 'Integral' }).click();
+    await expect(dataSheet.locator('svg[aria-label="Cumulative integral plot"]')).toBeVisible();
+
+    // 6. Switch to Resample mode and create a clean 40-point PCHIP uniform grid copy
+    await labModes.getByRole('radio', { name: 'Resample' }).click();
+    await dataSheet.getByLabel('Points').fill('40');
+    await dataSheet.getByRole('button', { name: 'Save grid' }).click();
+    await expect(dataSheet).toContainText('40 / 40 included');
+
+    await dataSheet.getByRole('button', { name: 'Close Data and Fit sheet' }).click();
+
+    // 7. Test Series Transform & Two-Series Math inside Series tab
+    await inspector.getByRole('button', { name: /Transform & series math/i }).click();
+    await inspector.getByRole('button', { name: 'Norm 0–1' }).click();
+    await expect(inspector).toContainText('norm 0-1');
+
+    // 8. Test Crop, Straighten & Auto-Contrast modal
+    await page.getByRole('button', { name: 'Files menu' }).click();
+    await page.getByRole('menuitem', { name: 'Image edits' }).click();
+    const editDialog = page.locator('[role="dialog"]', {
+      hasText: 'Adjust, crop & straighten figure',
+    });
+    await expect(editDialog).toBeVisible();
+    await expect(editDialog.getByLabel('Fine deskew angle')).toBeVisible();
+    await editDialog.getByRole('button', { name: 'Draw crop box' }).click();
+    await editDialog.getByRole('button', { name: 'Auto-enhance' }).click();
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, '07-crop-deskew-modal.png'),
+      fullPage: false,
+    });
+    await editDialog.getByRole('button', { name: 'Cancel' }).click();
+
+    monitor.assertClean('power-features-lab');
+  });
 });
 
 test.describe('PlotDigitizer Mobile Responsive & Compact Dock Layout Audit (390x844)', () => {

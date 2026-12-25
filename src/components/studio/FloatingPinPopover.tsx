@@ -241,6 +241,15 @@ export function FloatingPinPopover() {
     if (nextPin) {
       setSelectedPinId(nextPin.id);
     } else if (isLastCalibrationPin) {
+      const solved = getActiveAxis(useStudioStore.getState());
+      if (isXyLike && !solved.quality.isValid) {
+        const missing = solved.pins.find((p) =>
+          (pinUsesX(p) && p.valX === undefined) || (pinUsesY(p) && p.valY === undefined),
+        );
+        setSelectedPinId(missing?.id ?? pin.id);
+        useStudioStore.getState().showToast('Check the axis values before extracting.', 'warn');
+        return;
+      }
       setSelectedPinId(null);
       setActiveInspectorTab(
         activeAxis.plotType === 'heatmap' ? 'heatmap' : 'extract',

@@ -1,9 +1,11 @@
 /**
  * PlotDigitizer CV Web Worker RPC Client (`src/workers/cvClient.ts`)
  * - Wraps `new Worker(new URL('./cvWorker.ts', import.meta.url), { type: 'module' })`
- * - Monotonic jobId tracking + stale-preview superseding (latest preview wins, never floods worker)
+ * - Monotonic jobId tracking + strict latest-wins coalescing for preview `RUN_EXTRACTION`
+ *   and hover `SNAP_MARKER` (at most 1 in-flight per lane, intermediate calls dropped cleanly)
  * - Clones ImageData/mask buffers before Transferable postMessage so caller Canvas buffers stay intact
- * - Automatic transparent synchronous fallback when `typeof Worker === 'undefined'` (e.g. Node/Vitest)
+ * - Automatic lazy-loaded synchronous fallback when `typeof Worker === 'undefined'` (e.g. Node/Vitest),
+ *   keeping the heavy CV engine tree-shaken out of the browser main bundle
  */
 
 import type { CVModuleContract, CVWorkerClientContract } from '../types/contracts.ts';
@@ -31,23 +33,6 @@ import type {
   InkClassificationResult,
   PaletteSwatch,
 } from '../types/worker.ts';
-import {
-  autoCalibrateWithOcrSync,
-  calibrateColorbarSync,
-  classifyInkAtPointSync,
-  createMask,
-  detectErrorBarsSync,
-  detectPlotBoxSync,
-  extractPaletteSync,
-  guidedTraceSync,
-  magicWandMask as magicWandMaskSync,
-  removeGridSync,
-  runExtractionSync,
-  runInkCheckSync,
-  sampleHeatmapGridSync,
-  sampleHeatmapLineSync,
-  snapMarkerSync,
-} from '../core/cv/index.ts';
 
 function makeAbortError(message: string): Error {
   const err = new Error(message);
@@ -58,7 +43,6 @@ function makeAbortError(message: string): Error {
 interface PendingJob {
   resolve: (resp: CVWorkerResponse) => void;
   reject: (err: Error) => void;
-  isPreview?: boolean;
 }
 
 interface QueuedPreview {
@@ -70,6 +54,18 @@ interface QueuedPreview {
     matchedPixelCount: number;
     warnings: string[];
     durationMs: number;
+  }) => void;
+  reject: (err: Error) => void;
+}
+
+interface QueuedSnap {
+  cursor: PixelPoint;
+  radiusPx: number;
+  colorFilter?: ColorFilterConfig;
+  resolve: (val: {
+    snapped: PixelPoint | null;
+    featureKind: 'marker' | 'ridge' | 'crossing' | 'corner' | 'none';
+    confidence: number;
   }) => void;
   reject: (err: Error) => void;
 }
@@ -97,9 +93,36 @@ export function createCVWorkerClient(): CVWorkerClientContract {
   let nextJobId = 1;
   const pending = new Map<number, PendingJob>();
 
-  // Preview coalescing: at most 1 preview in-flight, 1 latest preview queued
+  // Strict latest-wins preview coalescing:
+  // activePreviewJobId stays set until the worker ACTUALLY finishes that jobId,
+  // preventing superseded slider ticks from piling up in the worker mailbox.
   let activePreviewJobId: number | null = null;
+  let activePreviewItem: QueuedPreview | null = null;
   let queuedPreview: QueuedPreview | null = null;
+
+  // Strict latest-wins snap coalescing:
+  // at most 1 SNAP_MARKER job in flight; newer cursor hovers replace the single pending slot.
+  let activeSnapJobId: number | null = null;
+  let activeSnapItem: QueuedSnap | null = null;
+  let queuedSnap: QueuedSnap | null = null;
+
+  const dispatchPreviewNow = (item: QueuedPreview): void => {
+    if (disposed || !worker) {
+      item.reject(new Error('CV Worker client has been disposed.'));
+      return;
+    }
+    const jobId = nextJobId++;
+    activePreviewJobId = jobId;
+    activePreviewItem = item;
+    worker.postMessage({
+      type: 'RUN_EXTRACTION',
+      jobId,
+      params: item.params,
+      axisSystem: item.axisSystem,
+      plotBoxPolygon: item.plotBoxPolygon,
+      isPreview: true,
+    } satisfies CVWorkerRequest);
+  };
 
   const flushQueuedPreview = (): void => {
     if (disposed || activePreviewJobId !== null || !queuedPreview) return;
@@ -108,45 +131,76 @@ export function createCVWorkerClient(): CVWorkerClientContract {
     dispatchPreviewNow(next);
   };
 
-  const dispatchPreviewNow = (item: QueuedPreview): void => {
+  const dispatchSnapNow = (item: QueuedSnap): void => {
+    if (disposed || !worker) {
+      item.reject(new Error('CV Worker client has been disposed.'));
+      return;
+    }
     const jobId = nextJobId++;
-    activePreviewJobId = jobId;
-    sendRequest(
-      {
-        type: 'RUN_EXTRACTION',
-        jobId,
-        params: item.params,
-        axisSystem: item.axisSystem,
-        plotBoxPolygon: item.plotBoxPolygon,
-        isPreview: true,
-      },
-      undefined,
-      true,
-    )
-      .then((resp) => {
-        if (resp.type !== 'EXTRACTION_RESULT') {
-          throw new Error(`Unexpected response type: ${resp.type}`);
-        }
-        item.resolve({
-          points: resp.points,
-          matchedPixelCount: resp.matchedPixelCount,
-          warnings: resp.warnings,
-          durationMs: resp.durationMs,
-        });
-      })
-      .catch((err: unknown) => {
-        item.reject(err instanceof Error ? err : new Error(String(err)));
-      })
-      .finally(() => {
-        if (activePreviewJobId === jobId) {
-          activePreviewJobId = null;
-        }
-        flushQueuedPreview();
-      });
+    activeSnapJobId = jobId;
+    activeSnapItem = item;
+    worker.postMessage({
+      type: 'SNAP_MARKER',
+      jobId,
+      cursor: item.cursor,
+      radiusPx: item.radiusPx,
+      colorFilter: item.colorFilter,
+    } satisfies CVWorkerRequest);
+  };
+
+  const flushQueuedSnap = (): void => {
+    if (disposed || activeSnapJobId !== null || !queuedSnap) return;
+    const next = queuedSnap;
+    queuedSnap = null;
+    dispatchSnapNow(next);
   };
 
   worker.onmessage = (event: MessageEvent<CVWorkerResponse>): void => {
     const resp = event.data;
+
+    if (activePreviewJobId !== null && resp.jobId === activePreviewJobId) {
+      activePreviewJobId = null;
+      const item = activePreviewItem;
+      activePreviewItem = null;
+      if (item) {
+        if (resp.type === 'ERROR') {
+          item.reject(new Error(resp.message));
+        } else if (resp.type !== 'EXTRACTION_RESULT') {
+          item.reject(new Error(`Unexpected response type: ${resp.type}`));
+        } else {
+          item.resolve({
+            points: resp.points,
+            matchedPixelCount: resp.matchedPixelCount,
+            warnings: resp.warnings,
+            durationMs: resp.durationMs,
+          });
+        }
+      }
+      flushQueuedPreview();
+      return;
+    }
+
+    if (activeSnapJobId !== null && resp.jobId === activeSnapJobId) {
+      activeSnapJobId = null;
+      const item = activeSnapItem;
+      activeSnapItem = null;
+      if (item) {
+        if (resp.type === 'ERROR') {
+          item.reject(new Error(resp.message));
+        } else if (resp.type !== 'SNAP_MARKER_RESULT') {
+          item.reject(new Error(`Unexpected response type: ${resp.type}`));
+        } else {
+          item.resolve({
+            snapped: resp.snapped,
+            featureKind: resp.featureKind,
+            confidence: resp.confidence,
+          });
+        }
+      }
+      flushQueuedSnap();
+      return;
+    }
+
     const job = pending.get(resp.jobId);
     if (!job) return;
     pending.delete(resp.jobId);
@@ -158,29 +212,47 @@ export function createCVWorkerClient(): CVWorkerClientContract {
     job.resolve(resp);
   };
 
-  worker.onerror = (event: ErrorEvent): void => {
-    const err = new Error(event.message || 'CV Worker encountered a runtime error.');
+  const rejectAllInFlight = (err: Error): void => {
     for (const [, job] of pending) {
       job.reject(err);
     }
     pending.clear();
+
+    if (activePreviewItem) {
+      activePreviewItem.reject(err);
+      activePreviewItem = null;
+    }
     if (queuedPreview) {
       queuedPreview.reject(err);
       queuedPreview = null;
     }
     activePreviewJobId = null;
+
+    if (activeSnapItem) {
+      activeSnapItem.reject(err);
+      activeSnapItem = null;
+    }
+    if (queuedSnap) {
+      queuedSnap.reject(err);
+      queuedSnap = null;
+    }
+    activeSnapJobId = null;
+  };
+
+  worker.onerror = (event: ErrorEvent): void => {
+    const err = new Error(event.message || 'CV Worker encountered a runtime error.');
+    rejectAllInFlight(err);
   };
 
   const sendRequest = (
     req: CVWorkerRequest,
     transfer?: Transferable[],
-    isPreview = false,
   ): Promise<CVWorkerResponse> => {
     if (disposed || !worker) {
       return Promise.reject(new Error('CV Worker client has been disposed.'));
     }
     return new Promise<CVWorkerResponse>((resolve, reject) => {
-      pending.set(req.jobId, { resolve, reject, isPreview });
+      pending.set(req.jobId, { resolve, reject });
       if (transfer && transfer.length > 0) {
         worker!.postMessage(req, transfer);
       } else {
@@ -235,18 +307,21 @@ export function createCVWorkerClient(): CVWorkerClientContract {
       durationMs: number;
     }> {
       if (options?.isPreview) {
-        // Supersede any queued older preview (latest preview wins!)
-        if (queuedPreview) {
-          queuedPreview.reject(makeAbortError('Superseded by newer preview extraction.'));
-          queuedPreview = null;
+        if (disposed || !worker) {
+          return Promise.reject(new Error('CV Worker client has been disposed.'));
         }
-        // Mark any in-flight older preview cancelled immediately so stale results never overwrite UI
-        if (activePreviewJobId !== null) {
-          const stale = pending.get(activePreviewJobId);
-          if (stale) {
-            pending.delete(activePreviewJobId);
-            stale.reject(makeAbortError('Superseded by newer preview extraction.'));
-          }
+        // Supersede any queued older preview (latest preview wins, intermediate frames dropped)
+        if (queuedPreview) {
+          const prevQueued = queuedPreview;
+          queuedPreview = null;
+          prevQueued.reject(makeAbortError('Superseded by newer preview extraction.'));
+        }
+        // Detach caller of in-flight preview immediately while keeping activePreviewJobId
+        // occupied until the worker actually finishes that jobId
+        if (activePreviewItem) {
+          const prevActive = activePreviewItem;
+          activePreviewItem = null;
+          prevActive.reject(makeAbortError('Superseded by newer preview extraction.'));
         }
         return new Promise((resolve, reject) => {
           const item: QueuedPreview = {
@@ -346,7 +421,7 @@ export function createCVWorkerClient(): CVWorkerClientContract {
       return resp.result;
     },
 
-    async snapMarker(
+    snapMarker(
       cursor: PixelPoint,
       radiusPx: number,
       colorFilter?: ColorFilterConfig,
@@ -355,22 +430,33 @@ export function createCVWorkerClient(): CVWorkerClientContract {
       featureKind: 'marker' | 'ridge' | 'crossing' | 'corner' | 'none';
       confidence: number;
     }> {
-      const jobId = nextJobId++;
-      const resp = await sendRequest({
-        type: 'SNAP_MARKER',
-        jobId,
-        cursor,
-        radiusPx,
-        colorFilter,
-      });
-      if (resp.type !== 'SNAP_MARKER_RESULT') {
-        throw new Error(`Unexpected response type: ${resp.type}`);
+      if (disposed || !worker) {
+        return Promise.reject(new Error('CV Worker client has been disposed.'));
       }
-      return {
-        snapped: resp.snapped,
-        featureKind: resp.featureKind,
-        confidence: resp.confidence,
-      };
+      if (queuedSnap) {
+        const prevQueued = queuedSnap;
+        queuedSnap = null;
+        prevQueued.reject(makeAbortError('Superseded by newer snap marker query.'));
+      }
+      if (activeSnapItem) {
+        const prevActive = activeSnapItem;
+        activeSnapItem = null;
+        prevActive.reject(makeAbortError('Superseded by newer snap marker query.'));
+      }
+      return new Promise((resolve, reject) => {
+        const item: QueuedSnap = {
+          cursor,
+          radiusPx,
+          colorFilter,
+          resolve,
+          reject,
+        };
+        if (activeSnapJobId === null) {
+          dispatchSnapNow(item);
+        } else {
+          queuedSnap = item;
+        }
+      });
     },
 
     async detectErrorBars(
@@ -535,25 +621,19 @@ export function createCVWorkerClient(): CVWorkerClientContract {
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      const err = makeAbortError('CV Worker client disposed.');
-      for (const [, job] of pending) {
-        job.reject(err);
-      }
-      pending.clear();
-      if (queuedPreview) {
-        queuedPreview.reject(err);
-        queuedPreview = null;
-      }
-      activePreviewJobId = null;
+      rejectAllInFlight(makeAbortError('CV Worker client disposed.'));
       worker?.terminate();
       worker = null;
     },
   };
 }
 
+type CVIndexModule = typeof import('../core/cv/index.ts');
+
 /**
  * Synchronous in-process fallback client used automatically in Node/Vitest environments
- * where global `Worker` is undefined.
+ * where global `Worker` is undefined. Dynamically imports `../core/cv/index.ts` on demand
+ * so production browser bundles never ship duplicate CV code on the main thread.
  */
 function createSyncFallbackClient(): CVWorkerClientContract {
   let disposed = false;
@@ -561,6 +641,8 @@ function createSyncFallbackClient(): CVWorkerClientContract {
   let cachedWidth = 0;
   let cachedHeight = 0;
   let cachedMask: Uint8Array | null = null;
+
+  const cvModulePromise: Promise<CVIndexModule> = import('../core/cv/index.ts');
 
   const requireImage = (): { rgba: Uint8ClampedArray; width: number; height: number } => {
     if (disposed) throw new Error('CV Worker client has been disposed.');
@@ -577,6 +659,7 @@ function createSyncFallbackClient(): CVWorkerClientContract {
       cachedWidth = imageData.width;
       cachedHeight = imageData.height;
       cachedMask = null;
+      await cvModulePromise;
     },
 
     async updateMask(mask: Uint8Array): Promise<void> {
@@ -594,9 +677,10 @@ function createSyncFallbackClient(): CVWorkerClientContract {
       axisSystem: AxisSystem,
       options?: { plotBoxPolygon?: PixelPoint[]; isPreview?: boolean },
     ) {
+      const cv = await cvModulePromise;
       const t0 = performance.now();
       const { rgba, width, height } = requireImage();
-      const res = runExtractionSync(
+      const res = cv.runExtractionSync(
         rgba,
         width,
         height,
@@ -614,8 +698,9 @@ function createSyncFallbackClient(): CVWorkerClientContract {
     },
 
     async guidedTrace(waypoints, targetColor, bgColor, stepPx) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return guidedTraceSync(
+      return cv.guidedTraceSync(
         rgba,
         width,
         height,
@@ -627,8 +712,9 @@ function createSyncFallbackClient(): CVWorkerClientContract {
     },
 
     async extractPalette(maxColors, useMask) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return extractPaletteSync(
+      return cv.extractPaletteSync(
         rgba,
         width,
         height,
@@ -638,23 +724,27 @@ function createSyncFallbackClient(): CVWorkerClientContract {
     },
 
     async detectPlotBox() {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return detectPlotBoxSync(rgba, width, height);
+      return cv.detectPlotBoxSync(rgba, width, height);
     },
 
     async removeGrid(maxTiltDeg, plotBox) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return removeGridSync(rgba, width, height, maxTiltDeg, plotBox);
+      return cv.removeGridSync(rgba, width, height, maxTiltDeg, plotBox);
     },
 
     async snapMarker(cursor, radiusPx, colorFilter) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return snapMarkerSync(rgba, width, height, cursor, radiusPx, colorFilter);
+      return cv.snapMarkerSync(rgba, width, height, cursor, radiusPx, colorFilter);
     },
 
     async detectErrorBars(points, markerRadiusPx, maxWhiskerPx, detectHorizontal) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return detectErrorBarsSync(
+      return cv.detectErrorBarsSync(
         rgba,
         width,
         height,
@@ -666,13 +756,15 @@ function createSyncFallbackClient(): CVWorkerClientContract {
     },
 
     async calibrateColorbar(config) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return calibrateColorbarSync(rgba, width, height, config);
+      return cv.calibrateColorbarSync(rgba, width, height, config);
     },
 
     async sampleHeatmapGrid(axisSystem, colorbar, nx, ny, xMin, xMax, yMin, yMax) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return sampleHeatmapGridSync(
+      return cv.sampleHeatmapGridSync(
         rgba,
         width,
         height,
@@ -688,8 +780,9 @@ function createSyncFallbackClient(): CVWorkerClientContract {
     },
 
     async sampleHeatmapLine(axisSystem, colorbar, startPx, endPx, numSamples) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return sampleHeatmapLineSync(
+      return cv.sampleHeatmapLineSync(
         rgba,
         width,
         height,
@@ -702,11 +795,12 @@ function createSyncFallbackClient(): CVWorkerClientContract {
     },
 
     async magicWandMask(seed, toleranceDeltaE, mode) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
       if (!cachedMask || cachedMask.length !== width * height) {
-        cachedMask = createMask(width, height);
+        cachedMask = cv.createMask(width, height);
       }
-      const affectedPixels = magicWandMaskSync(
+      const affectedPixels = cv.magicWandMask(
         rgba,
         width,
         height,
@@ -719,18 +813,21 @@ function createSyncFallbackClient(): CVWorkerClientContract {
     },
 
     async runInkCheck(points, colorFilter, plotBox) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return runInkCheckSync(rgba, width, height, points, colorFilter, plotBox);
+      return cv.runInkCheckSync(rgba, width, height, points, colorFilter, plotBox);
     },
 
     async classifyInkAtPoint(clickPx, colorFilter) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return classifyInkAtPointSync(rgba, width, height, clickPx, colorFilter);
+      return cv.classifyInkAtPointSync(rgba, width, height, clickPx, colorFilter);
     },
 
     async autoCalibrateWithOcr(panelIndex?: number) {
+      const cv = await cvModulePromise;
       const { rgba, width, height } = requireImage();
-      return autoCalibrateWithOcrSync(rgba, width, height, panelIndex ?? 0);
+      return cv.autoCalibrateWithOcrSync(rgba, width, height, panelIndex ?? 0);
     },
 
     dispose(): void {

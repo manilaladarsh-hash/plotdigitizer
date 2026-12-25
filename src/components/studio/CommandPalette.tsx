@@ -10,6 +10,8 @@ import {
   Eraser,
   Eye,
   FilePlus2,
+  FileSpreadsheet,
+  Filter,
   Frame,
   Grid3x3,
   History,
@@ -43,7 +45,7 @@ import {
   type ComponentType,
   type KeyboardEvent,
 } from 'react';
-import { findBestCurveFit } from '../../core/analysis/index.ts';
+import { findBestCurveFit, transformSeriesSingle } from '../../core/analysis/index.ts';
 import {
   exportCsv,
   exportWpdTarArchive,
@@ -76,7 +78,12 @@ const FIT_MODEL_LABELS: Record<FitModelType, string> = {
   power: 'Power law',
   gaussian: 'Gaussian peak',
   lorentzian: 'Lorentzian peak',
+  'pseudo-voigt': 'Pseudo-Voigt peak',
+  'stretched-exp': 'Stretched exp (KWW)',
+  'double-exp': 'Double exponential',
+  'damped-sine': 'Damped cosine',
   logistic: 'Logistic sigmoid',
+  custom: 'Custom formula',
 };
 
 interface PaletteAction {
@@ -420,6 +427,16 @@ export function CommandPalette() {
         run: () => void cv.runAutoCalibrateWithOcr({ autoApply: true }),
       },
       {
+        id: 'cv-setup-all-panels',
+        group: 'Extraction and vision',
+        label: 'Setup all detected panels (multi-panel)',
+        subtitle: 'Create independent calibrated axis systems for every subplot at once',
+        keywords: 'setup all detected panels multi panel subplot calibrate stacked figure',
+        icon: Layers,
+        disabled: !hasImage,
+        run: () => void cv.runSetupAllPanels(),
+      },
+      {
         id: 'cv-pick-curve',
         group: 'Extraction and vision',
         label: 'Pick curve on image',
@@ -607,6 +624,108 @@ export function CommandPalette() {
         run: () => runFit('lorentzian'),
       },
       {
+        id: 'fit-pseudo-voigt',
+        group: 'Curve fitting',
+        label: 'Fit Pseudo-Voigt peak',
+        subtitle: 'Lorentzian + Gaussian lineshape for XRD, NMR/NQR, Raman',
+        keywords: 'fit pseudo voigt peak spectroscopy xrd nmr nqr raman fwhm',
+        icon: Activity,
+        disabled: !hasImage,
+        run: () => runFit('pseudo-voigt'),
+      },
+      {
+        id: 'fit-stretched-exp',
+        group: 'Curve fitting',
+        label: 'Fit Stretched exponential (KWW)',
+        subtitle: 'Relaxation decay y = A*exp(-(x/tau)^beta) + y0',
+        keywords: 'fit stretched exponential kww relaxation t1 beta tau decay',
+        icon: Activity,
+        disabled: !hasImage,
+        run: () => runFit('stretched-exp'),
+      },
+      {
+        id: 'fit-double-exp',
+        group: 'Curve fitting',
+        label: 'Fit Double exponential',
+        subtitle: 'Two-component exponential decay or growth',
+        keywords: 'fit double bi exponential two component relaxation decay',
+        icon: Activity,
+        disabled: !hasImage,
+        run: () => runFit('double-exp'),
+      },
+      {
+        id: 'fit-damped-sine',
+        group: 'Curve fitting',
+        label: 'Fit Damped cosine oscillation',
+        subtitle: 'Decaying sinusoidal ringdown A*exp(-gamma*x)*cos(omega*x+phi)+y0',
+        keywords: 'fit damped sine cosine oscillation ringdown rabi spin echo',
+        icon: Activity,
+        disabled: !hasImage,
+        run: () => runFit('damped-sine'),
+      },
+      {
+        id: 'fit-custom',
+        group: 'Curve fitting',
+        label: 'Fit Custom formula (Arrhenius, Curie-Weiss, Hill...)',
+        subtitle: 'Type any safe algebraic formula f(x; a, b, c) to fit via LM',
+        keywords: 'fit custom formula equation expression arrhenius curie weiss hill user defined',
+        icon: Sparkles,
+        disabled: !hasImage,
+        run: () => runFit('custom'),
+      },
+      {
+        id: 'analysis-flag-outliers',
+        group: 'Curve fitting',
+        label: 'Auto-flag stray outliers (MAD)',
+        subtitle: 'Automatically exclude erratic spikes from fits and exports',
+        keywords: 'auto flag stray outliers mad clean filter exclude noise spikes',
+        icon: Filter,
+        disabled: !hasImage || activePointCount < 5,
+        run: () => {
+          store().autoFlagOutliers(3.5);
+        },
+      },
+      {
+        id: 'analysis-normalize-01',
+        group: 'Curve fitting',
+        label: 'Normalize series to [0, 1]',
+        subtitle: 'Create a normalized copy of the active series',
+        keywords: 'normalize series scale 0 1 transform math',
+        icon: SlidersHorizontal,
+        disabled: !hasImage || activePointCount < 2,
+        run: () => {
+          const s = store();
+          const ds = getActiveDataset(s);
+          const { points, suffix } = transformSeriesSingle(ds.points, 'normalize-01');
+          s.createDerivedSeries(`${ds.name} (${suffix})`, points, {
+            origin: 'interpolated',
+            historyLabel: 'Normalize series',
+          });
+          s.showToast(`Created normalized copy of ${ds.name}.`, 'verified');
+        },
+      },
+      {
+        id: 'analysis-smooth-sg',
+        group: 'Curve fitting',
+        label: 'Smooth series (Savitzky-Golay)',
+        subtitle: 'Create a cubic Savitzky-Golay smoothed copy preserving peak heights',
+        keywords: 'smooth series savitzky golay filter denoise copy',
+        icon: Spline,
+        disabled: !hasImage || activePointCount < 5,
+        run: () => {
+          const s = store();
+          const ds = getActiveDataset(s);
+          const { points, suffix } = transformSeriesSingle(ds.points, 'savgol-smooth', {
+            windowSize: 7,
+          });
+          s.createDerivedSeries(`${ds.name} (${suffix})`, points, {
+            origin: 'interpolated',
+            historyLabel: 'Smooth series (SG-7)',
+          });
+          s.showToast(`Created smoothed copy of ${ds.name}.`, 'verified');
+        },
+      },
+      {
         id: 'fit-linear',
         group: 'Curve fitting',
         label: 'Fit Linear',
@@ -732,11 +851,21 @@ export function CommandPalette() {
         run: quickExportWpdTar,
       },
       {
+        id: 'project-import-csv',
+        group: 'Export and project',
+        label: 'Overlay CSV / paste reference data',
+        subtitle: 'Plot your own experimental CSV or Excel rows directly on the figure',
+        keywords: 'overlay csv paste reference data import excel origin compare experimental',
+        icon: FileSpreadsheet,
+        disabled: !hasImage,
+        run: () => store().openModal('importData'),
+      },
+      {
         id: 'project-image-edits',
         group: 'Export and project',
-        label: 'Image edits',
-        subtitle: 'Rotate, flip, contrast, invert, and remove grid',
-        keywords: 'image edits rotate flip brightness contrast invert',
+        label: 'Crop, straighten & adjust image',
+        subtitle: 'Interactive crop box, fine deskew rotation, auto-contrast, invert, grid removal',
+        keywords: 'image edits crop straighten deskew rotate flip brightness contrast auto enhance invert',
         icon: SlidersHorizontal,
         disabled: !hasImage,
         run: () => store().openModal('imageEdits'),

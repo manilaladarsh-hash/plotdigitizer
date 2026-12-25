@@ -48,6 +48,7 @@ export interface CVActions {
     panelIndex?: number;
     autoApply?: boolean;
   }) => Promise<AutoCalibrateResult | null>;
+  runSetupAllPanels: () => Promise<void>;
   runFullAutoDigitize: () => Promise<void>;
   runRemoveGrid: () => Promise<void>;
   runDetectErrorBars: () => Promise<void>;
@@ -537,8 +538,11 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
   const clientRef = useRef<CVWorkerClientContract | null>(null);
   const previewSeqRef = useRef(0);
   const guidedSeqRef = useRef(0);
+  const snapSeqRef = useRef(0);
   const syncedImageVersionRef = useRef(-1);
   const syncPromiseRef = useRef<{ version: number; promise: Promise<void> } | null>(null);
+  const syncedMaskVersionRef = useRef(-1);
+  const workerHasNonEmptyMaskRef = useRef(false);
   const lastPaletteScopeKeyRef = useRef<string>('');
 
   const imageVersion = useStudioStore((s) => s.imageVersion);
@@ -577,6 +581,11 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     return () => {
       clientRef.current?.dispose();
       clientRef.current = null;
+      syncedImageVersionRef.current = -1;
+      syncPromiseRef.current = null;
+      syncedMaskVersionRef.current = -1;
+      workerHasNonEmptyMaskRef.current = false;
+      lastPaletteScopeKeyRef.current = '';
     };
   }, []);
 
@@ -590,6 +599,9 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       const client = getClient();
       const promise = client.setImage(imgData).then(() => {
         syncedImageVersionRef.current = version;
+        // SET_IMAGE resets cachedMask = null inside the CV worker
+        syncedMaskVersionRef.current = -1;
+        workerHasNonEmptyMaskRef.current = false;
       });
       syncPromiseRef.current = { version, promise };
       try {
@@ -638,9 +650,15 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       const clearReq = client.clearMask();
       const [maskRes, palRes] = await Promise.allSettled([maskReq, palReq, clearReq]);
 
-      const latestMask = useStudioStore.getState().maskBuffer;
+      const latestState = useStudioStore.getState();
+      const latestMask = latestState.maskBuffer;
       if (hasUserMaskPixels(latestMask)) {
         await client.updateMask(latestMask!);
+        syncedMaskVersionRef.current = latestState.maskVersion;
+        workerHasNonEmptyMaskRef.current = true;
+      } else {
+        syncedMaskVersionRef.current = latestState.maskVersion;
+        workerHasNonEmptyMaskRef.current = false;
       }
 
       if (maskRes.status === 'rejected') throw maskRes.reason;
@@ -663,11 +681,16 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       try {
         await syncImageIfNeeded(imgData, imageVersion);
         if (cancelled) return;
-        if (hasUserMaskPixels(state.maskBuffer)) {
-          await client.updateMask(state.maskBuffer!);
-        } else {
+        const afterSync = useStudioStore.getState();
+        const hasMask = hasUserMaskPixels(afterSync.maskBuffer);
+        if (hasMask) {
+          await client.updateMask(afterSync.maskBuffer!);
+          workerHasNonEmptyMaskRef.current = true;
+        } else if (workerHasNonEmptyMaskRef.current) {
           await client.clearMask();
+          workerHasNonEmptyMaskRef.current = false;
         }
+        syncedMaskVersionRef.current = afterSync.maskVersion;
         const pal = await extractPaletteScoped(client);
         if (cancelled) return;
         const latest = useStudioStore.getState();
@@ -739,14 +762,23 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     };
   }, [imageVersion, activePanelBoxKey, getClient, syncImageIfNeeded, extractPaletteScoped]);
 
-  // Sync mask buffer whenever maskVersion changes
+  // Sync mask buffer whenever maskVersion changes (skip redundant no-op clears)
   useEffect(() => {
     const state = useStudioStore.getState();
     if (!state.processedImageData) return;
+    if (syncedMaskVersionRef.current === maskVersion) return;
+    const hasMask = hasUserMaskPixels(state.maskBuffer);
+    if (!hasMask && !workerHasNonEmptyMaskRef.current) {
+      syncedMaskVersionRef.current = maskVersion;
+      return;
+    }
     const client = getClient();
-    if (hasUserMaskPixels(state.maskBuffer)) {
+    syncedMaskVersionRef.current = maskVersion;
+    if (hasMask) {
+      workerHasNonEmptyMaskRef.current = true;
       void client.updateMask(state.maskBuffer!);
     } else {
+      workerHasNonEmptyMaskRef.current = false;
       void client.clearMask();
     }
   }, [maskVersion, getClient]);
@@ -762,11 +794,12 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     const state = useStudioStore.getState();
     if (!state.processedImageData) return;
 
+    let cancelled = false;
     const seq = ++previewSeqRef.current;
     const timer = window.setTimeout(() => {
       void (async () => {
         const latest = useStudioStore.getState();
-        if (!latest.processedImageData) return;
+        if (cancelled || !latest.processedImageData) return;
         const axis = getActiveAxis(latest);
         const { params: effectiveParams, plotBoxPolygon } = resolvePlotBoxExtraction(
           latest.project.extractionParams,
@@ -776,23 +809,24 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         );
         try {
           const client = getClient();
-          if (syncedImageVersionRef.current !== latest.imageVersion) {
-            await client.setImage(latest.processedImageData);
-            syncedImageVersionRef.current = latest.imageVersion;
-          }
+          await syncImageIfNeeded(latest.processedImageData, latest.imageVersion);
+          if (cancelled || previewSeqRef.current !== seq) return;
           const res = await client.runExtraction(effectiveParams, axis, {
             plotBoxPolygon,
             isPreview: true,
           });
-          if (previewSeqRef.current !== seq) return;
+          if (cancelled || previewSeqRef.current !== seq) return;
           useStudioStore.getState().setPreviewResult(res);
         } catch {
-          // Ignore transient superseded preview errors
+          // Ignore transient superseded preview errors cleanly
         }
       })();
-    }, 90);
+    }, 24);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     livePreviewEnabled,
     activeInspectorTab,
@@ -802,6 +836,7 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     imageVersion,
     maskVersion,
     getClient,
+    syncImageIfNeeded,
   ]);
 
   // Live guided trace update whenever waypoints >= 2
@@ -809,6 +844,7 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
     if (guidedWaypoints.length < 2) return;
     const state = useStudioStore.getState();
     if (!state.processedImageData) return;
+    let cancelled = false;
     const seq = ++guidedSeqRef.current;
     const targetColor = state.project.extractionParams.colorFilter.swatches[0] ?? {
       r: 0,
@@ -820,13 +856,15 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
 
     void (async () => {
       try {
+        await syncImageIfNeeded(state.processedImageData!, state.imageVersion);
+        if (cancelled || guidedSeqRef.current !== seq) return;
         const res = await getClient().guidedTrace(
           guidedWaypoints,
           targetColor,
           bgColor,
           stepPx,
         );
-        if (guidedSeqRef.current !== seq) return;
+        if (cancelled || guidedSeqRef.current !== seq) return;
         useStudioStore
           .getState()
           .setGuidedPreview(res.rawPath, res.resampledPoints);
@@ -834,7 +872,17 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
         // Ignore superseded trace errors
       }
     })();
-  }, [guidedWaypoints, extractionParams.dxPx, extractionParams.colorFilter.swatches, getClient]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    guidedWaypoints,
+    extractionParams.dxPx,
+    extractionParams.colorFilter.swatches,
+    getClient,
+    syncImageIfNeeded,
+  ]);
 
   const actions = useMemo<CVActions>(() => {
     const ensureImageSynced = async (silent = false): Promise<boolean> => {
@@ -1120,6 +1168,7 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
               );
           }
         } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') return;
           useStudioStore
             .getState()
             .showToast(
@@ -1383,6 +1432,47 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
           if (!silent) {
             useStudioStore.getState().setCvBusy(false, null);
           }
+        }
+      },
+
+      runSetupAllPanels: async () => {
+        if (!(await ensureImageSynced())) return;
+        const client = getClient();
+        const state = useStudioStore.getState();
+        const existingPanels = state.detectedPlotBoxOffer?.ocrResult?.panels ?? [];
+        state.setCvBusy(true, 'Reading axes across all panels...');
+        try {
+          const first =
+            state.detectedPlotBoxOffer?.ocrResult ??
+            (await client.autoCalibrateWithOcr(0));
+          const panelCount = Math.max(existingPanels.length, first?.panels?.length ?? 1);
+          if (panelCount <= 1) {
+            if (first) {
+              useStudioStore.getState().applyOcrCalibration(first, { openPopoverIfIncomplete: true });
+            } else {
+              useStudioStore.getState().showToast('No panels detected automatically.', 'warn');
+            }
+            return;
+          }
+
+          const allResults: AutoCalibrateResult[] = [];
+          for (let i = 0; i < panelCount; i++) {
+            useStudioStore
+              .getState()
+              .setCvBusy(true, `Calibrating panel ${i + 1} of ${panelCount}...`);
+            const res = await client.autoCalibrateWithOcr(i);
+            allResults.push(res);
+          }
+          useStudioStore.getState().setupAllDetectedPanels(allResults);
+        } catch (err) {
+          useStudioStore
+            .getState()
+            .showToast(
+              err instanceof Error ? err.message : 'Multi-panel setup failed.',
+              'error',
+            );
+        } finally {
+          useStudioStore.getState().setCvBusy(false, null);
         }
       },
 
@@ -1724,7 +1814,12 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
       runSnapMarker: async (cursor) => {
         const state = useStudioStore.getState();
         if (!state.processedImageData) return null;
+        const seq = ++snapSeqRef.current;
         try {
+          if (syncedImageVersionRef.current !== state.imageVersion) {
+            await syncImageIfNeeded(state.processedImageData, state.imageVersion);
+            if (snapSeqRef.current !== seq) return null;
+          }
           const client = getClient();
           const localRgb = sampleLocalChromaticInkForSnap(
             cursor,
@@ -1740,11 +1835,14 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
               threshold: 22,
             };
             res = await client.snapMarker(cursor, 14, localColorFilter);
+            if (snapSeqRef.current !== seq) return null;
             if (!res.snapped) {
               res = await client.snapMarker(cursor, 14, undefined);
+              if (snapSeqRef.current !== seq) return null;
             }
           } else {
             res = await client.snapMarker(cursor, 14, undefined);
+            if (snapSeqRef.current !== seq) return null;
           }
 
           const cur = useStudioStore.getState();
@@ -1754,7 +1852,10 @@ export function CVWorkerProvider({ children }: { children: ReactNode }) {
             cur.setLastSnapKind('none');
           }
           return res.snapped;
-        } catch {
+        } catch (err) {
+          if (snapSeqRef.current !== seq || (err instanceof Error && err.name === 'AbortError')) {
+            return null;
+          }
           useStudioStore.getState().setLastSnapKind('none');
           return null;
         }

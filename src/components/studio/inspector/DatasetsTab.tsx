@@ -1,5 +1,20 @@
-import { Eye, EyeOff, Plus, Sparkles, Table2, Trash2 } from 'lucide-react';
-import { useId, useMemo } from 'react';
+import {
+  Eye,
+  EyeOff,
+  FileSpreadsheet,
+  Filter,
+  Plus,
+  Sparkles,
+  Table2,
+  Trash2,
+} from 'lucide-react';
+import { useId, useMemo, useState } from 'react';
+import {
+  combineTwoSeries,
+  transformSeriesSingle,
+  type SingleSeriesTransformOp,
+  type TwoSeriesCombineOp,
+} from '../../../core/analysis/index.ts';
 import { SERIES_PALETTE } from '../../../store/constants.ts';
 import { getActiveDataset, useStudioStore } from '../../../store/studioStore.ts';
 import type {
@@ -36,6 +51,16 @@ const UNCERTAINTY_OPTIONS: Array<{ value: UncertaintyType; label: string }> = [
   { value: 'measurement', label: 'Instrument uncertainty' },
 ];
 
+const QUICK_TRANSFORMS: Array<{ op: SingleSeriesTransformOp; label: string; title: string }> = [
+  { op: 'normalize-01', label: 'Norm 0–1', title: 'Scale Y to [0, 1]' },
+  { op: 'normalize-peak', label: 'Norm peak', title: 'Divide Y by max(|Y|)' },
+  { op: 'baseline-linear', label: 'Baseline sub', title: 'Subtract straight line between endpoints' },
+  { op: 'y-over-x', label: 'y / x', title: 'Divide Y by X (e.g. 1/(T₁T) from 1/T₁ vs T)' },
+  { op: 'inv-x', label: 'vs 1/x', title: 'Plot Y against 1/X (Arrhenius)' },
+  { op: 'ln-y', label: 'ln(y)', title: 'Natural logarithm of positive Y values' },
+  { op: 'savgol-smooth', label: 'Smooth', title: 'Savitzky-Golay cubic smoothing copy' },
+];
+
 export function DatasetsTab() {
   const datasets = useStudioStore((s) => s.project.datasets);
   const activeDatasetId = useStudioStore((s) => s.project.activeDatasetId);
@@ -46,9 +71,13 @@ export function DatasetsTab() {
   const deleteDataset = useStudioStore((s) => s.deleteDataset);
   const clearDatasetPoints = useStudioStore((s) => s.clearDatasetPoints);
   const sortDatasetPoints = useStudioStore((s) => s.sortDatasetPoints);
+  const createDerivedSeries = useStudioStore((s) => s.createDerivedSeries);
+  const autoFlagOutliers = useStudioStore((s) => s.autoFlagOutliers);
   const activeStats = useStudioStore((s) => s.activeStats);
   const setDataSheetOpen = useStudioStore((s) => s.setDataSheetOpen);
   const setActiveInspectorTab = useStudioStore((s) => s.setActiveInspectorTab);
+  const openModal = useStudioStore((s) => s.openModal);
+  const showToast = useStudioStore((s) => s.showToast);
 
   const uid = useId();
   const activeDataset = useMemo(
@@ -61,6 +90,62 @@ export function DatasetsTab() {
     () => datasets.reduce((sum, d) => sum + d.points.length, 0),
     [datasets],
   );
+  const otherDatasets = useMemo(
+    () => datasets.filter((d) => d.id !== activeDataset.id && d.points.length >= 2),
+    [datasets, activeDataset.id],
+  );
+
+  const [mathOpen, setMathOpen] = useState(false);
+  const [combineTargetId, setCombineTargetId] = useState<string>('');
+  const [combineOp, setCombineOp] = useState<TwoSeriesCombineOp>('subtract');
+  const [scaleYRaw, setScaleYRaw] = useState('1');
+  const [offsetYRaw, setOffsetYRaw] = useState('0');
+
+  const resolvedCombineTarget =
+    otherDatasets.find((d) => d.id === combineTargetId) ?? otherDatasets[0] ?? null;
+
+  const handleSingleTransform = (op: SingleSeriesTransformOp) => {
+    if (activeDataset.points.length < 2) {
+      showToast('Extract at least 2 points before transforming a series.', 'warn');
+      return;
+    }
+    const scaleY = Number(scaleYRaw);
+    const offsetY = Number(offsetYRaw);
+    const { points, suffix } = transformSeriesSingle(activeDataset.points, op, {
+      scaleY: Number.isFinite(scaleY) ? scaleY : 1,
+      offsetY: Number.isFinite(offsetY) ? offsetY : 0,
+      windowSize: 7,
+    });
+    if (points.length === 0) {
+      showToast('No valid points remained after this transform (check signs/zeros).', 'warn');
+      return;
+    }
+    const name = `${activeDataset.name} (${suffix})`;
+    const count = createDerivedSeries(name, points, {
+      origin: 'interpolated',
+      historyLabel: `Transform series (${suffix})`,
+      axisSystemId: activeDataset.axisSystemId,
+    });
+    showToast(`Created "${name}" (${count} points).`, 'verified');
+  };
+
+  const handleCombineTwoSeries = () => {
+    if (!resolvedCombineTarget) return;
+    const pts = combineTwoSeries(activeDataset.points, resolvedCombineTarget.points, combineOp);
+    if (pts.length === 0) {
+      showToast('The two series do not share an overlapping X range.', 'warn');
+      return;
+    }
+    const opSymbol =
+      combineOp === 'subtract' ? '−' : combineOp === 'add' ? '+' : combineOp === 'divide' ? '/' : '×';
+    const name = `${activeDataset.name} ${opSymbol} ${resolvedCombineTarget.name}`;
+    const count = createDerivedSeries(name, pts, {
+      origin: 'interpolated',
+      historyLabel: `Series math (${opSymbol})`,
+      axisSystemId: activeDataset.axisSystemId,
+    });
+    showToast(`Created "${name}" (${count} PCHIP-aligned points).`, 'verified');
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -72,7 +157,7 @@ export function DatasetsTab() {
               No curves extracted yet
             </div>
             <p className="text-[11.5px] leading-snug text-[var(--ink-secondary)]">
-              Pick a curve color in Extract to trace automatically, or add points manually.
+              Pick a curve color in Extract to trace automatically, or overlay your own CSV data.
             </p>
             <button
               type="button"
@@ -85,7 +170,7 @@ export function DatasetsTab() {
           </div>
         ) : (
           <p className="mb-2.5 text-[11.5px] leading-snug text-[var(--ink-secondary)]">
-            Rename, recolor, sort, or hide extracted curves before opening Data & Fit.
+            Rename, transform, compare, or overlay CSV series before opening Data &amp; Fit.
           </p>
         )}
 
@@ -98,9 +183,7 @@ export function DatasetsTab() {
                 key={ds.id}
                 onClick={() => selectDataset(ds.id)}
                 className={`flex cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-2 transition-surface ${
-                  active
-                    ? 'bg-[var(--accent-soft)]'
-                    : 'hover:bg-[var(--bg-subtle)]'
+                  active ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-subtle)]'
                 }`}
               >
                 <div className="flex min-w-0 items-center gap-2.5">
@@ -133,7 +216,10 @@ export function DatasetsTab() {
                     {ds.visible ? (
                       <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                     ) : (
-                      <EyeOff className="h-3.5 w-3.5 text-[var(--ink-tertiary)]" aria-hidden="true" />
+                      <EyeOff
+                        className="h-3.5 w-3.5 text-[var(--ink-tertiary)]"
+                        aria-hidden="true"
+                      />
                     )}
                   </button>
                 </div>
@@ -238,6 +324,119 @@ export function DatasetsTab() {
             )}
           </div>
         </div>
+
+        {/* Progressive Disclosure: Transform & Series Algebra */}
+        <DisclosureSection
+          title="Transform & series math"
+          summary="New copy"
+          open={mathOpen}
+          onOpenChange={setMathOpen}
+        >
+          {mathOpen && (
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_TRANSFORMS.map((t) => (
+                <button
+                  key={t.op}
+                  type="button"
+                  title={t.title}
+                  disabled={activeDataset.points.length < 2}
+                  onClick={() => handleSingleTransform(t.op)}
+                  className="rams-btn-subtle rams-btn-sm h-7 px-2 text-[11px]"
+                >
+                  {t.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                title="Auto-exclude erratic points via local MAD"
+                disabled={activeDataset.points.length < 5}
+                onClick={() => autoFlagOutliers(3.5)}
+                className="rams-btn-subtle rams-btn-sm h-7 px-2 text-[11px]"
+              >
+                <Filter className="h-3 w-3" aria-hidden="true" />
+                <span>Flag outliers</span>
+              </button>
+            </div>
+
+            {/* Linear Scale & Offset */}
+            <div className="space-y-1.5">
+              <span className="block text-[11px] text-[var(--ink-secondary)]">
+                Scale &amp; shift Y (a·y + b)
+              </span>
+              <div className="flex items-center gap-1.5 tabular-nums">
+                <input
+                  type="text"
+                  aria-label="Y scale multiplier"
+                  value={scaleYRaw}
+                  onChange={(e) => setScaleYRaw(e.target.value)}
+                  placeholder="a"
+                  className="rams-input rams-input-sm w-16 text-right"
+                />
+                <span className="text-[var(--ink-tertiary)]">· y +</span>
+                <input
+                  type="text"
+                  aria-label="Y offset"
+                  value={offsetYRaw}
+                  onChange={(e) => setOffsetYRaw(e.target.value)}
+                  placeholder="b"
+                  className="rams-input rams-input-sm w-16 text-right"
+                />
+                <button
+                  type="button"
+                  disabled={activeDataset.points.length < 1}
+                  onClick={() => handleSingleTransform('scale-offset')}
+                  className="rams-btn-subtle rams-btn-sm flex-1"
+                >
+                  Apply
+                </button>
+              </div>
+            </div>
+
+            {/* Two-Series Algebra (A op B via PCHIP alignment) */}
+            {otherDatasets.length > 0 && (
+              <div className="space-y-1.5 border-t border-[var(--border-hairline)] pt-2.5">
+                <span className="block text-[11px] text-[var(--ink-secondary)]">
+                  Compare two series (PCHIP aligned)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Two-series math operation"
+                    value={combineOp}
+                    onChange={(e) => setCombineOp(e.target.value as TwoSeriesCombineOp)}
+                    className="rams-select rams-select-sm w-20"
+                  >
+                    <option value="subtract">A − B</option>
+                    <option value="divide">A / B</option>
+                    <option value="add">A + B</option>
+                    <option value="multiply">A × B</option>
+                  </select>
+                  <select
+                    aria-label="Second series B"
+                    value={resolvedCombineTarget?.id ?? ''}
+                    onChange={(e) => setCombineTargetId(e.target.value)}
+                    className="rams-select rams-select-sm min-w-0 flex-1"
+                  >
+                    {otherDatasets.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  disabled={activeDataset.points.length < 1 || !resolvedCombineTarget}
+                  onClick={handleCombineTwoSeries}
+                  className="rams-btn-subtle rams-btn-sm w-full"
+                >
+                  Create derived series
+                </button>
+              </div>
+            )}
+          </div>
+          )}
+        </DisclosureSection>
 
         {/* Progressive Disclosure: Marker, Axis Binding & Summary Stats */}
         <DisclosureSection
@@ -372,7 +571,7 @@ export function DatasetsTab() {
       </div>
 
       {/* Sticky Quiet Footer */}
-      <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border-hairline)] px-3.5 py-2.5">
+      <div className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border-hairline)] px-3.5 py-2.5">
         <button
           type="button"
           onClick={() => addDataset()}
@@ -383,11 +582,20 @@ export function DatasetsTab() {
         </button>
         <button
           type="button"
+          onClick={() => openModal('importData')}
+          title="Overlay external CSV or pasted data on the calibrated figure"
+          className="rams-btn-subtle rams-btn-sm px-2.5"
+        >
+          <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>CSV</span>
+        </button>
+        <button
+          type="button"
           onClick={() => setDataSheetOpen(true)}
-          className="rams-btn-subtle rams-btn-sm px-3"
+          className="rams-btn-subtle rams-btn-sm px-2.5"
         >
           <Table2 className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Data & Fit</span>
+          <span>Fit</span>
         </button>
       </div>
     </div>

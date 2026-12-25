@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Download,
   FilePlus2,
+  FileSpreadsheet,
   FolderOpen,
   HelpCircle,
   Layers,
@@ -79,6 +80,8 @@ export function TopFloatingBar() {
 
   const hasImageEdits =
     imageEdits.rotationDeg !== 0 ||
+    Math.abs(imageEdits.fineRotationDeg ?? 0) >= 0.05 ||
+    Boolean(imageEdits.cropRect) ||
     imageEdits.flipH ||
     imageEdits.flipV ||
     imageEdits.brightness !== 0 ||
@@ -209,6 +212,25 @@ export function TopFloatingBar() {
                   <span className="inline-flex items-center gap-2">
                     <Upload className="h-3.5 w-3.5 text-[var(--ink-secondary)]" aria-hidden="true" />
                     <span>Import WPD .tar / .json</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!hasImage}
+                  onClick={() => {
+                    setFilesOpen(false);
+                    openModal('importData');
+                  }}
+                  className="studio-menu-item"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <FileSpreadsheet
+                      className="h-3.5 w-3.5 text-[var(--ink-secondary)]"
+                      aria-hidden="true"
+                    />
+                    <span>Overlay CSV / paste data</span>
                   </span>
                 </button>
 

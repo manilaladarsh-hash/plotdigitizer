@@ -32,6 +32,7 @@ import {
   detectLegendBoxesSync,
   detectPlotBoxSync,
   encodeMaskRle,
+  expandToEnclosingSpineBox,
   extractPaletteSync,
   guidedTraceSync,
   invertMask,
@@ -2239,5 +2240,162 @@ describe('Real-world plot CV: hollow markers, dots-on-curves, legend exclusion &
       (s) => rgbToLab(s.rgb).L < 42 && Math.hypot(rgbToLab(s.rgb).a, rgbToLab(s.rgb).b) < 14,
     );
     expect(hasDarkUnmasked).toBe(true);
+  });
+
+  it('recovers 100% of red dots bisected by an overlying blue spline (including dots above Y2=250 in Matplotlib margins and at (0,0)) with 1 centered hit per dot and 0 subtle-legend hits', () => {
+    const W = 720;
+    const H = 480;
+    const bg: RgbColor = { r: 235, g: 235, b: 235 };
+    const spine: RgbColor = { r: 24, g: 24, b: 24 };
+    const gridColor: RgbColor = { r: 165, g: 165, b: 165 };
+    const legBorder: RgbColor = { r: 198, g: 198, b: 198 }; // Subtle Matplotlib #C6C6C6 legend edge
+    const red: RgbColor = { r: 215, g: 20, b: 20 };
+    const blue: RgbColor = { r: 10, g: 30, b: 180 };
+    const img = makeBlankImage(W, H, bg);
+
+    // Outer black spines [70..680] x [36..420]
+    const spL = 70;
+    const spR = 680;
+    const spT = 36;
+    const spB = 420;
+    fillRect(img, W, H, spL, spT, spR - spL + 1, 2, spine);
+    fillRect(img, W, H, spL, spB - 1, spR - spL + 1, 2, spine);
+    fillRect(img, W, H, spL, spT, 2, spB - spT + 1, spine);
+    fillRect(img, W, H, spR - 1, spT, 2, spB - spT + 1, spine);
+
+    // Matplotlib padded data coordinate mapping: ticks X 0..800, Y 0..250 sit inset from spines!
+    // Data extends to y = 277 (above Y2=250!) and starts at (0, 0) right at (X1, Y1)!
+    const toPxX = (x: number) => 98 + (x / 800) * (654 - 98);
+    const toPxY = (y: number) => 400 - (y / 250) * (400 - 92);
+
+    // Draw interior gray gridlines right through X=0, 100..800 and Y=0, 50..250
+    for (let x = 0; x <= 800; x += 100) {
+      const gx = Math.round(toPxX(x));
+      fillRect(img, W, H, gx, spT + 2, 1, spB - spT - 4, gridColor);
+    }
+    for (let y = 0; y <= 250; y += 50) {
+      const gy = Math.round(toPxY(y));
+      fillRect(img, W, H, spL + 2, gy, spR - spL - 4, 1, gridColor);
+    }
+
+    // 24 red Original Data dots from (0, 0) up to (780, 276) — including 4 dots ABOVE Y2=250!
+    const dataPts: Array<{ x: number; y: number; px: number; py: number }> = [];
+    for (let i = 0; i < 24; i++) {
+      const t = i / 23;
+      const x = t * 780;
+      const y =
+        t < 0.85
+          ? 250 * Math.pow(t / 0.85, 1.05)
+          : 250 + 26 * Math.sin(((t - 0.85) / 0.15) * (Math.PI / 2));
+      dataPts.push({ x, y, px: toPxX(x), py: toPxY(y) });
+    }
+    expect(dataPts.filter((p) => p.y > 250).length).toBeGreaterThanOrEqual(3);
+
+    // Draw red circles FIRST, then draw a 3.5px BLUE Cubic Spline Fit ON TOP of the red circles!
+    // This bisects every red circle diagonally into 2 disconnected red crescent halves!
+    for (const p of dataPts) {
+      drawCircle(img, W, H, p.px, p.py, 5.5, red, true);
+    }
+    for (let i = 0; i + 1 < dataPts.length; i++) {
+      const a = dataPts[i]!;
+      const b = dataPts[i + 1]!;
+      drawLine(img, W, H, a.px, a.py, b.px, b.py, 3.6, blue);
+    }
+
+    // Subtle Matplotlib rounded-style legend box in top-left corner [80..260] x [46..126]
+    fillRect(img, W, H, 80, 46, 180, 80, { r: 244, g: 244, b: 244 });
+    fillRect(img, W, H, 80, 46, 180, 2, legBorder);
+    fillRect(img, W, H, 80, 124, 180, 2, legBorder);
+    fillRect(img, W, H, 80, 46, 2, 80, legBorder);
+    fillRect(img, W, H, 258, 46, 2, 80, legBorder);
+    // Decoy red dot + blue line + dark text glyphs inside top-left legend
+    drawCircle(img, W, H, 100, 64, 5.2, red, true);
+    drawLine(img, W, H, 90, 90, 112, 90, 3, blue);
+    for (const rowY of [59, 85, 108]) {
+      for (let k = 0; k < 9; k++) {
+        fillRect(img, W, H, 122 + k * 12, rowY, 7, 9, spine);
+      }
+    }
+
+    // Calibrated tick-pin polygon strictly covering [X=0..800] x [Y=0..250] (inset from spines!)
+    const tickBox = {
+      x: toPxX(0),
+      y: toPxY(250),
+      width: toPxX(800) - toPxX(0),
+      height: toPxY(0) - toPxY(250),
+    };
+    const tickPoly = [
+      { px: tickBox.x, py: tickBox.y + tickBox.height },
+      { px: tickBox.x + tickBox.width, py: tickBox.y + tickBox.height },
+      { px: tickBox.x + tickBox.width, py: tickBox.y },
+      { px: tickBox.x, py: tickBox.y },
+    ];
+
+    // 1. expandToEnclosingSpineBox must ignore interior gray gridlines and snap to all 4 black spines
+    const expanded = expandToEnclosingSpineBox(img, W, H, tickBox);
+    expect(Math.abs(expanded.x - spL)).toBeLessThanOrEqual(3);
+    expect(Math.abs(expanded.y - spT)).toBeLessThanOrEqual(3);
+    expect(Math.abs(expanded.x + expanded.width - spR)).toBeLessThanOrEqual(3);
+    expect(Math.abs(expanded.y + expanded.height - spB)).toBeLessThanOrEqual(3);
+
+    // 2. Subtle Matplotlib #C6C6C6 top-left legend box must be detected
+    const legends = detectLegendBoxesSync(img, W, H, tickBox);
+    expect(legends.length).toBeGreaterThanOrEqual(1);
+    expect(legends.some((l) => l.x <= 88 && l.y <= 54 && l.width >= 150)).toBe(true);
+
+    // 3. blob-markers on red with calibrated tickPoly must recover ALL 24/24 red dots
+    //    (including all dots above Y2=250 and (0,0)), 1 exact centered point per dot (NO 2x split!), 0 legend hits!
+    const axis = makeLinearAxis(toPxX(0), toPxX(800), toPxY(0), toPxY(250));
+    const redRes = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('blob-markers', red, {
+        clipToPlotBox: true,
+        minBlobAreaPx: 12,
+        maxBlobAreaPx: 2500,
+        minCircularity: 0.35,
+        colorFilter: {
+          mode: 'foreground',
+          metric: 'lab76',
+          swatches: [red],
+          threshold: 25,
+        },
+      }),
+      axis,
+      tickPoly,
+    );
+
+    expect(redRes.points).toHaveLength(dataPts.length);
+    // Zero legend hits
+    expect(redRes.points.every((p) => !(p.px >= 78 && p.px <= 262 && p.py >= 44 && p.py <= 128))).toBe(true);
+    // Every single dot recovered within < 1.2 px of true center (even though bisected by blue spline!)
+    for (let i = 0; i < dataPts.length; i++) {
+      const exp = dataPts[i]!;
+      const nearestDist = Math.min(
+        ...redRes.points.map((p) => Math.hypot(p.px - exp.px, p.py - exp.py)),
+      );
+      expect(nearestDist).toBeLessThan(1.2);
+    }
+
+    // 4. skeleton-ridge on blue must trace past Y2=250 all the way up to (780, 276) with 0 legend hits
+    const blueRes = runExtractionSync(
+      img,
+      W,
+      H,
+      null,
+      makeDefaultParams('skeleton-ridge', blue, {
+        clipToPlotBox: true,
+        dxPx: 8,
+      }),
+      axis,
+      tickPoly,
+    );
+    expect(blueRes.points.length).toBeGreaterThan(45);
+    expect(blueRes.points.every((p) => !(p.px >= 78 && p.px <= 262 && p.py >= 44 && p.py <= 128))).toBe(true);
+    // Topmost traced blue pixel must extend well above the Y2=250 line (py < toPxY(250) - 20)
+    const minBluePy = Math.min(...blueRes.points.map((p) => p.py));
+    expect(minBluePy).toBeLessThan(toPxY(250) - 20);
   });
 });

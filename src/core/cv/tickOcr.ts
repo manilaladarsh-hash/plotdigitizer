@@ -17,12 +17,52 @@ import type {
   DetectedTickLabel,
 } from '../../types/worker.ts';
 import { detectPlotBoxSync } from './autoAxesAndGrid.ts';
-import { estimateBackgroundRgb, rgbBytesToLabTuple, rgbToLab } from './colorSpace.ts';
+import {
+  computeRgbaFingerprint,
+  estimateBackgroundRgb,
+  rgbBytesToLabInto,
+  rgbToLab,
+} from './colorSpace.ts';
 import {
   classifyGlyphPatch,
   type CharMatchCandidate,
   type GlyphLineContext,
 } from './glyphTemplates.ts';
+
+const _ocrLabScratch = new Float64Array(3);
+
+const plotPanelsCache = new WeakMap<
+  ArrayBufferLike,
+  Map<string, { fp: number; panels: DetectedPlotBox[] }>
+>();
+
+const ocrAxisCache = new WeakMap<
+  ArrayBufferLike,
+  Map<string, { fp: number; xFit: AxisOcrAxisFit | null; yFit: AxisOcrAxisFit | null; summary: string }>
+>();
+
+function cloneDetectedBox(b: DetectedPlotBox): DetectedPlotBox {
+  return {
+    rect: { ...b.rect },
+    confidence: b.confidence,
+    proposedPins: {
+      x1: { ...b.proposedPins.x1 },
+      x2: { ...b.proposedPins.x2 },
+      y1: { ...b.proposedPins.y1 },
+      y2: { ...b.proposedPins.y2 },
+    },
+  };
+}
+
+function cloneAxisFit(fit: AxisOcrAxisFit | null): AxisOcrAxisFit | null {
+  if (!fit) return null;
+  return {
+    ...fit,
+    p1: { ...fit.p1 },
+    p2: { ...fit.p2 },
+    ticks: fit.ticks.map((t) => ({ ...t })),
+  };
+}
 
 /* ============================================================================
  * 1. Multi-Panel Plot Frame Detection (`detectPlotPanelsSync`)
@@ -185,6 +225,27 @@ export function detectPlotPanelsSync(
 ): DetectedPlotBox[] {
   if (width < 32 || height < 32) return [];
 
+  const fp = computeRgbaFingerprint(rgba, width, height);
+  const cacheKey = `${width}x${height}@${rgba.byteOffset}`;
+  let bufMap = plotPanelsCache.get(rgba.buffer);
+  const cached = bufMap?.get(cacheKey);
+  if (cached && cached.fp === fp) {
+    return cached.panels.map(cloneDetectedBox);
+  }
+
+  const savePanels = (panels: DetectedPlotBox[]): DetectedPlotBox[] => {
+    if (!bufMap) {
+      bufMap = new Map();
+      plotPanelsCache.set(rgba.buffer, bufMap);
+    }
+    if (bufMap.size >= 8 && !bufMap.has(cacheKey)) {
+      const oldest = bufMap.keys().next().value;
+      if (oldest !== undefined) bufMap.delete(oldest);
+    }
+    bufMap.set(cacheKey, { fp, panels });
+    return panels.map(cloneDetectedBox);
+  };
+
   const stride = Math.max(1, Math.floor(Math.max(width, height) / 900));
   const sw = Math.max(1, Math.floor(width / stride));
   const sh = Math.max(1, Math.floor(height / stride));
@@ -212,6 +273,8 @@ export function detectPlotPanelsSync(
 
   const spineH = new Uint8Array(sw * sh);
   const spineV = new Uint8Array(sw * sh);
+  const rowCountH = new Uint16Array(sh);
+  const colCountV = new Uint16Array(sw);
   // Adaptive contrast threshold handles white paper, gray #DCDCDC/#C1C1C1 figures, and dark mode
   // while still ignoring pale gray gridlines (#E2E8F0 / #CCCCCC).
   const spineContrastThresh =
@@ -223,22 +286,31 @@ export function detectPlotPanelsSync(
     const rU2 = (y - 2) * sw;
     const r0 = y * sw;
     const rD2 = (y + 2) * sw;
+    let rCntH = 0;
     for (let x = 2; x < sw - 2; x++) {
       const g = gray[r0 + x]!;
-      if (Math.abs(g - bgLuma) < spineContrastThresh) continue;
+      const bgDiff = g >= bgLuma ? g - bgLuma : bgLuma - g;
+      if (bgDiff < spineContrastThresh) continue;
 
       // Must have edge contrast on at least one orthogonal side (rejects solid dark heatmap interiors!)
-      const dUp = Math.abs(g - gray[rU2 + x]!);
-      const dDn = Math.abs(g - gray[rD2 + x]!);
+      const gU = gray[rU2 + x]!;
+      const gD = gray[rD2 + x]!;
+      const dUp = g >= gU ? g - gU : gU - g;
+      const dDn = g >= gD ? g - gD : gD - g;
       if (dUp >= edgeDeltaThresh || dDn >= edgeDeltaThresh) {
         spineH[r0 + x] = 1;
+        rCntH++;
       }
-      const dLt = Math.abs(g - gray[r0 + x - 2]!);
-      const dRt = Math.abs(g - gray[r0 + x + 2]!);
+      const gL = gray[r0 + x - 2]!;
+      const gR = gray[r0 + x + 2]!;
+      const dLt = g >= gL ? g - gL : gL - g;
+      const dRt = g >= gR ? g - gR : gR - g;
       if (dLt >= edgeDeltaThresh || dRt >= edgeDeltaThresh) {
         spineV[r0 + x] = 1;
+        colCountV[x] = colCountV[x]! + 1;
       }
     }
+    rowCountH[y] = rCntH;
   }
 
   const minPanelW = Math.max(60 / stride, Math.floor(sw * 0.15));
@@ -246,9 +318,10 @@ export function detectPlotPanelsSync(
   const minSegX = Math.max(20, Math.floor(minPanelW * 0.85));
   const minSegY = Math.max(20, Math.floor(minPanelH * 0.85));
 
-  // Extract contiguous dark horizontal edge runs (allowing <= 2px small breaks)
+  // Extract contiguous dark horizontal edge runs (skip rows with < minSegX edge pixels!)
   const rawHoriz: Segment1D[] = [];
   for (let y = 2; y < sh - 2; y++) {
+    if (rowCountH[y]! < minSegX) continue;
     const row = y * sw;
     let x = 2;
     while (x < sw - 2) {
@@ -276,9 +349,10 @@ export function detectPlotPanelsSync(
     }
   }
 
-  // Extract contiguous dark vertical edge runs (allowing <= 2px small breaks)
+  // Extract contiguous dark vertical edge runs (skip columns with < minSegY edge pixels!)
   const rawVert: Segment1D[] = [];
   for (let x = 2; x < sw - 2; x++) {
+    if (colCountV[x]! < minSegY) continue;
     let y = 2;
     while (y < sh - 2) {
       if (spineV[y * sw + x] === 0) {
@@ -543,7 +617,7 @@ export function detectPlotPanelsSync(
     }
   }
 
-  if (scored.length === 0) return [];
+  if (scored.length === 0) return savePanels([]);
 
   // Sort best-first (prefer high score & larger clean frames over tiny inner fragments)
   scored.sort((a, b) => {
@@ -592,7 +666,7 @@ export function detectPlotPanelsSync(
     }
   }
 
-  if (accepted.length === 0) return [];
+  if (accepted.length === 0) return savePanels([]);
 
   // Sort in clean reading order (top-to-bottom, left-to-right),
   // while keeping any outer main plot containing an inset strictly at panels[0].
@@ -612,9 +686,9 @@ export function detectPlotPanelsSync(
 
   if (outerContainer) {
     const others = sortReadingOrder(boxes.filter((b) => b !== outerContainer));
-    return [outerContainer, ...others];
+    return savePanels([outerContainer, ...others]);
   }
-  return sortReadingOrder(boxes);
+  return savePanels(sortReadingOrder(boxes));
 }
 
 /* ============================================================================
@@ -767,7 +841,10 @@ function buildBandInkRoi(
           maxC - minC >= 20 &&
           Math.abs(pr - bgRgb.r) + Math.abs(pg - bgRgb.g) + Math.abs(pb - bgRgb.b) > 30
         ) {
-          const [L, a, lb] = rgbBytesToLabTuple(pr, pg, pb);
+          rgbBytesToLabInto(pr, pg, pb, _ocrLabScratch, 0);
+          const L = _ocrLabScratch[0]!;
+          const a = _ocrLabScratch[1]!;
+          const lb = _ocrLabScratch[2]!;
           const dL = lightPaper ? Math.max(0, bgLab.L - L) : Math.max(0, L - bgLab.L);
           const dE = Math.hypot(L - bgLab.L, a - bgLab.a, lb - bgLab.b);
           // Supports chromatic blue/orange ticks (e.g. Dual-Y plots) cleanly
@@ -2556,10 +2633,37 @@ export function ocrAxisTicksSync(
   height: number,
   plotBox: DetectedPlotBox,
 ): { xFit: AxisOcrAxisFit | null; yFit: AxisOcrAxisFit | null; summary: string } {
+  const fp = computeRgbaFingerprint(rgba, width, height);
+  const r = plotBox.rect;
+  const cacheKey = `${width}x${height}@${rgba.byteOffset}|${Math.round(r.x * 10)},${Math.round(r.y * 10)},${Math.round(r.width * 10)},${Math.round(r.height * 10)}`;
+  let bufMap = ocrAxisCache.get(rgba.buffer);
+  const cached = bufMap?.get(cacheKey);
+  if (cached && cached.fp === fp) {
+    return {
+      xFit: cloneAxisFit(cached.xFit),
+      yFit: cloneAxisFit(cached.yFit),
+      summary: cached.summary,
+    };
+  }
+
   const xFit = readXAxisTicks(rgba, width, height, plotBox);
   const yFit = readYAxisTicks(rgba, width, height, plotBox);
   const summary = buildAutoCalibrateSummary(plotBox, xFit, yFit);
-  return { xFit, yFit, summary };
+
+  if (!bufMap) {
+    bufMap = new Map();
+    ocrAxisCache.set(rgba.buffer, bufMap);
+  }
+  if (bufMap.size >= 16 && !bufMap.has(cacheKey)) {
+    const oldest = bufMap.keys().next().value;
+    if (oldest !== undefined) bufMap.delete(oldest);
+  }
+  bufMap.set(cacheKey, { fp, xFit, yFit, summary });
+  return {
+    xFit: cloneAxisFit(xFit),
+    yFit: cloneAxisFit(yFit),
+    summary,
+  };
 }
 
 /**

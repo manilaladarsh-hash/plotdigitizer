@@ -261,20 +261,20 @@ export function compileCustomFormula(formula: string): CompiledFormula {
   }
 
   function parseTerm(): AstNode {
-    let left = parsePower();
+    let left = parseUnary();
     while (peek().kind === 'op' && (peek().value === '*' || peek().value === '/')) {
       const op = consume().value as '*' | '/';
-      const right = parsePower();
+      const right = parseUnary();
       left = { type: 'binary', op, left, right };
     }
     return left;
   }
 
   function parsePower(): AstNode {
-    const base = parseUnary();
+    const base = parsePrimary();
     if (peek().kind === 'op' && peek().value === '^') {
       consume();
-      const exp = parsePower(); // right-associative: a^b^c = a^(b^c)
+      const exp = parseUnary(); // Allow signed exponents and right-associative powers.
       return { type: 'binary', op: '^', left: base, right: exp };
     }
     return base;
@@ -286,7 +286,7 @@ export function compileCustomFormula(formula: string): CompiledFormula {
       const arg = parseUnary();
       return { type: 'unary', op, arg };
     }
-    return parsePrimary();
+    return parsePower();
   }
 
   function parsePrimary(): AstNode {

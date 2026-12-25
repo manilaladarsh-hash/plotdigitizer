@@ -12,7 +12,7 @@ export interface PeakInfo {
   kind: 'peak' | 'valley';
   x: number;
   y: number;
-  /** Parabolic 3-point sub-sample refined peak X */
+  /** Parabolic vertex for a single extremum or X midpoint of a plateau */
   refinedX: number;
   prominence: number;
   baseline: number;
@@ -147,13 +147,14 @@ export function findPeaks(
 
   const findDirected = (sign: 1 | -1): PeakInfo[] => {
     const out: PeakInfo[] = [];
-    for (let i = 1; i < n - 1; i++) {
-      const yPrev = sign * pts[i - 1]!.y;
-      const yCurr = sign * pts[i]!.y;
-      const yNext = sign * pts[i + 1]!.y;
-      if (!(yCurr >= yPrev && yCurr > yNext) && !(yCurr > yPrev && yCurr >= yNext)) {
+    for (let start = 1, end = 1; start < n - 1; start = end + 1) {
+      const yCurr = sign * pts[start]!.y;
+      end = start;
+      while (end + 1 < n && pts[end + 1]!.y === pts[start]!.y) end++;
+      if (end === n - 1 || yCurr <= sign * pts[start - 1]!.y || yCurr <= sign * pts[end + 1]!.y) {
         continue;
       }
+      const i = Math.floor((start + end) / 2);
 
       // Compute exact topological prominence by walking left/right until hitting a higher peak
       let leftMin = yCurr;
@@ -216,8 +217,8 @@ export function findPeaks(
           ? rightHalfX - leftHalfX
           : null;
 
-      // 3-point Lagrange quadratic vertex refinement around i
-      let refinedX = pts[i]!.x;
+      // Use the midpoint in X for flat extrema, even on nonuniform grids.
+      let refinedX = (pts[start]!.x + pts[end]!.x) / 2;
       const x0 = pts[i - 1]!.x;
       const x1 = pts[i]!.x;
       const x2 = pts[i + 1]!.x;
@@ -227,7 +228,7 @@ export function findPeaks(
       const d10 = x1 - x0;
       const d21 = x2 - x1;
       const d20 = x2 - x0;
-      if (d10 > 1e-12 && d21 > 1e-12 && d20 > 1e-12) {
+      if (start === end && d10 > 1e-12 && d21 > 1e-12 && d20 > 1e-12) {
         const a2 = ((f2 - f1) / d21 - (f1 - f0) / d10) / d20;
         const a1 = (f1 - f0) / d10 - a2 * (x0 + x1);
         if (Math.abs(a2) > 1e-14) {
@@ -706,23 +707,22 @@ export function parseTabularCsvText(rawText: string): ParsedCsvSeries {
   let sawFirstDataRow = false;
 
   const splitCols = (line: string): string[] => {
-    const trimmed = line.trim();
-    if (trimmed.includes('\t')) return trimmed.split('\t').map((c) => c.trim().replace(/^"|"$/g, ''));
-    if (trimmed.includes(',')) return trimmed.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
-    if (trimmed.includes(';')) return trimmed.split(';').map((c) => c.trim().replace(/^"|"$/g, ''));
-    return trimmed.split(/\s+/).map((c) => c.trim().replace(/^"|"$/g, ''));
+    // Trimming a TSV line first would shift a missing leading column into X.
+    const separator = ['\t', ',', ';'].find((sep) => line.includes(sep));
+    const cells = separator ? line.split(separator) : line.trim().split(/\s+/);
+    return cells.map((c) => c.trim().replace(/^"|"$/g, '').trim());
   };
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!trimmed && !line.includes('\t')) continue;
     if (trimmed.startsWith('#') || trimmed.startsWith('//') || trimmed.startsWith('%')) {
       skippedLines++;
       continue;
     }
 
-    const cols = splitCols(trimmed);
-    if (cols.length < 2) {
+    const cols = splitCols(line);
+    if (!cols[0] || !cols[1]) {
       skippedLines++;
       continue;
     }

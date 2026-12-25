@@ -265,3 +265,30 @@ describe('Fine rotation deskew & auto-contrast image helpers', () => {
     expect(auto.contrast).toBeGreaterThan(20);
   });
 });
+
+describe('Scientific data input and extrema', () => {
+  it('binds powers before signs and accepts signed, right-associative exponents', () => {
+    const evaluate = (expr: string) => compileCustomFormula('a * ' + expr).evaluate(2, [1]);
+    expect(evaluate('exp(-x^2)')).toBeCloseTo(Math.exp(-4), 12);
+    expect(evaluate('(-x)^2')).toBe(4);
+    expect(evaluate('x^-2')).toBe(0.25);
+    expect(evaluate('-x^2^3')).toBe(-256);
+  });
+
+  it('skips missing cells without shifting TSV columns or rejecting real zeros', () => {
+    const data = parseTabularCsvText('X,Y\n1,\n,2\n,\n"  ",3\n\t4\t5\n6\t\t7\n0,0');
+    expect(data.rows).toEqual([{ x: 0, y: 0 }]);
+    expect(data.skippedLines).toBe(6);
+  });
+
+  it('counts flat peaks and valleys once and preserves other peaks under the limit', () => {
+    const points = makePoints([[0, 0], [1, 2], [2, 2], [3, 0], [4, 1], [5, 0]]);
+    const peaks = findPeaks(points, { maxPeaks: 2 });
+    expect(peaks.map((p) => p.refinedX)).toEqual([1.5, 4]);
+    expect(peaks[0]).toMatchObject({ fwhm: 2, area: 4 });
+    const valley = makePoints([[0, 2], [1, 0], [2, 0], [5, 0], [6, 2]]);
+    expect(findPeaks(valley, { includeValleys: true })).toMatchObject([
+      { kind: 'valley', refinedX: 3, fwhm: 5 },
+    ]);
+  });
+});

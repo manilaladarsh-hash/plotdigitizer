@@ -33,18 +33,18 @@ impl SegmentedFieldBuf {
     }
 
     pub fn ensure_and_clear(&mut self, total: usize) {
-        if self.fg_mask.len() < total {
-            self.fg_mask.resize(total, 0);
-            self.weights.resize(total, 0.0);
-            self.distances.resize(total, 0.0);
-            self.dirty_start = 0;
-            self.dirty_end = 0;
-        } else if self.dirty_end > self.dirty_start {
+        // Vec::resize preserves the old prefix, including any previous foreground.
+        if self.dirty_end > self.dirty_start {
             let end = self.dirty_end.min(self.fg_mask.len());
             self.fg_mask[self.dirty_start..end].fill(0);
             self.weights[self.dirty_start..end].fill(0.0);
             self.dirty_start = 0;
             self.dirty_end = 0;
+        }
+        if self.fg_mask.len() < total {
+            self.fg_mask.resize(total, 0);
+            self.weights.resize(total, 0.0);
+            self.distances.resize(total, 0.0);
         }
     }
 }

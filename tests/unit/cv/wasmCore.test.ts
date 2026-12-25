@@ -14,11 +14,31 @@ import {
   wasm_warp_perspective_quad,
   wasm_zhang_suen_thin,
 } from '../../../src/wasm/bridge.ts';
+import { WasmCvEngine } from '../../../src/wasm/pkg/plotdigitizer_core.js';
 import { colorDistance } from '../../../src/core/cv/colorSpace.ts';
 
 describe('Rust/WASM Core Engine (`plotdigitizer-core`)', () => {
   it('initializes compiled Rust WASM binary synchronously in Node/Vitest', () => {
     expect(isWasmReady()).toBe(true);
+  });
+
+  it('clears the previous mask and weights when a larger image reuses the engine', () => {
+    const engine = new WasmCvEngine();
+    const red = [255, 0, 0, 255];
+    const white = [255, 255, 255, 255];
+    const segment = (size: number) =>
+      engine.segment_foreground([], 0, size - 1, 0, size - 1, 0, true, 1, [255, 0, 0])[0];
+    try {
+      engine.set_image(Array(4).fill(red).flat(), 2, 2);
+      expect(segment(2)).toBe(4);
+      engine.set_image([red, ...Array(7).fill(white), red].flat(), 3, 3);
+      expect(segment(3)).toBe(2);
+      const expected = [1, 0, 0, 0, 0, 0, 0, 0, 1];
+      expect(Array.from(engine.read_fg_mask())).toEqual(expected);
+      expect(Array.from(engine.read_weights(), (w) => Number(w > 0))).toEqual(expected);
+    } finally {
+      engine.free();
+    }
   });
 
   it('matches TypeScript color distance metrics within 1e-9 across all 5 metrics', () => {
